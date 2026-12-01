@@ -6,11 +6,13 @@ to adult results.
 
 ## Requirements
 
-- Python 3.10+; the script uses only the standard library.
+- Python 3.10+; there are no third-party Python package dependencies.
+- Keep the shared `metadata_common.py` module alongside the scripts; both
+  entry points import it for Stash API and common helper functions.
 - A Stash API key and URL in the local `.env` file:
   - `STASH_URL`
   - `STASH_API_KEY`
-- `TMDB_API_KEY` in `.env` for the direct Scene fallback.
+- `TMDB_API_KEY` in `.env` for the direct Scene fallback outside Stash, as the TMDB scraper configured in Stash does not support quering by Scene Name.
 - The required scrapers and Stash-boxes configured in Stash. Run the
   configuration check before processing. If an integration is missing, the
   script stops and names what to configure manually.
@@ -21,14 +23,18 @@ arguments, logs, or committed documentation. `.env` is listed in
 Stash if required by those integrations; script credentials are read from
 `.env`.
 
-## Media mapping and processing
+## Media mapping and processing as full features
 
-Stash Scenes represent the media files. A feature file is represented by a
-Scene linked to a Group; the Group represents the feature.
+Full feature films are regarded as a Stash Scene object, named in the format "(Studio) - (Title) (Production Year)". e.g. "(Mustang Studios) - Night Watch 2 (1995)".
+For a feature film to be visualised properly in Stash i.e. vertical poster, an additional Stash Group with the name set as the film title will be created automatically.
 
-| Stash-visible file path | Scene tag | Group behavior                                              |
-| ----------------------- | --------- | ----------------------------------------------------------- |
-| `/data/features`        | `feature` | Ensure a corresponding Group exists, link it, and scrape it |
+## Media mapping and processing as individual scenes
+
+TODO
+
+| Stash-visible file path | Scene tag | Group behavior                                                                 |
+| ----------------------- | --------- | ---------------------------------------------------------------------------- |
+| `/data/features`        | `feature` | Reuse or create an unambiguous corresponding Group, link it, and scrape it   |
 
 For filenames matching `({studio}) - {title} ({yyyy})`, the script extracts
 those fields and uses `{title}` as the lookup query, even if the Scene has a
@@ -83,7 +89,7 @@ one unambiguously.
 The script uses only providers configured in Stash and applies unique
 exact-name matches (case- and punctuation-normalized).
 
-**Groups**
+### Groups
 
 1. GEVI
 2. GayAdultEmpire
@@ -92,14 +98,14 @@ exact-name matches (case- and punctuation-normalized).
 The Group scrapers require a known URL. The workflow does not perform
 name-based Group searches or implement custom scrapers.
 
-**Scenes**
+## Scenes
 
 1. StashDB
 2. TPDB
 3. GayAdultEmpire
 4. TMDB direct API
 
-**Performers**
+## Performers
 
 1. Waybig
 2. StashDB
@@ -140,13 +146,12 @@ Performers that already have a StashDB ID.
 Full-library Performer processing uses the local SQLite database
 `state/performer_scrape_state.sqlite`. Complete Performers are eligible again
 after 90 days; incomplete Performers (including those still missing metadata
-after a no-match) after 7 days; and attempts with errors after 1 day (the next
-daily run). Completion requires a name, all mapped scalar profile fields, a
-non-default image, and both StashDB and TPDB IDs. Changes to tracked profile
-data, URLs, Stash IDs, or the image make a Performer eligible immediately. The
-state also records the last attempt and Waybig headshot outcome. The database
-is created or updated only by `--apply` runs and is excluded from version
-control.
+after a no-match) after 7 days; and attempts with errors after 24 hours.
+Completion requires a name, all mapped scalar profile fields, a non-default
+image, and both StashDB and TPDB IDs. Changes to tracked profile data, URLs,
+Stash IDs, or the image make a Performer eligible immediately. The state also
+records the last attempt and Waybig headshot outcome. The database is created
+or updated only by `--apply` runs and is excluded from version control.
 
 ## Usage
 
@@ -157,16 +162,16 @@ python3 scrape_feature_metadata.py --check-config
 ```
 
 Test one feature in dry-run mode. Specify its Stash-visible filename without
-the extension:
+the extension. Replace this example with the exact filename in your library:
 
 ```sh
-python3 scrape_feature_metadata.py --file "(Catalina Video) - 2 Poles In 1 Hole (2000)"
+python3 scrape_feature_metadata.py --file "(Studio Name) - Feature Title (2000)"
 ```
 
 Review the log, then explicitly apply that one-file run:
 
 ```sh
-python3 scrape_feature_metadata.py --file "(Catalina Video) - 2 Poles In 1 Hole (2000)" --apply
+python3 scrape_feature_metadata.py --file "(Studio Name) - Feature Title (2000)" --apply
 ```
 
 Dry-run the full library:
@@ -188,27 +193,23 @@ least-recently-attempted records. Add `--force-performers` to ignore retry dates
 for the full-library Performer phase. A dry run consults existing state without
 changing it; it does not create a state database when none exists.
 
-To test the Performer workflow, first dry-run one Performer, then review the
-log before applying it:
+To preview the full-library Performer scheduler without applying updates:
 
 ```sh
-python3 scrape_performer_metadata.py --performer-id 3808
-python3 scrape_performer_metadata.py --performer-id 3808 --apply
 python3 scrape_feature_metadata.py --limit 1
 ```
 
-The applied single-Performer command updates Stash and records that Performer
-in the state database. The final command dry-runs one feature Scene and up to
-one eligible Performer; check `skipped_recent` in the log to confirm recent
-records are filtered. Use `--force-performers` in dry-run mode to preview the
-override without updating Stash or state. Single-file runs and the standalone
+This dry run processes up to one feature Scene and up to one eligible
+Performer; check `skipped_recent` in the log to confirm recently attempted
+Performers are filtered. Add `--force-performers` to preview bypassing retry
+dates without updating Stash or state. Single-file runs and the standalone
 single-Performer command deliberately bypass cooldown filtering, so use the
-full-library command to test eligibility. Do not schedule an `--apply` run
-until the one-file test has been reviewed.
+full-library command to test eligibility.
 
 Test a single Performer independently. The default is dry-run; `--apply` is
 required to update Stash. Use a Stash Performer ID to avoid ambiguity, or use
-an exact unique name:
+an exact unique name. This standalone command processes that Performer directly
+and does not use the full-library cooldown filter:
 
 ```sh
 python3 scrape_performer_metadata.py --performer-id 3830
@@ -216,11 +217,14 @@ python3 scrape_performer_metadata.py --performer-name "Alex Kof"
 python3 scrape_performer_metadata.py --performer-id 3830 --apply
 ```
 
+Review the dry-run log before using `--apply`. An applied standalone run updates
+Stash and records that Performer in the persistent state database.
+
 The standalone Performer command validates only the Waybig, StashDB, TPDB, and
 GEVI Performer integrations; it does not require the Scene/Group scrapers or
-TMDB API key. An applied standalone run also updates the persistent Performer
-state; a dry run does not. If StashDB returns multiple exact-name results,
-provide the intended StashDB UUID or profile URL to disambiguate:
+TMDB API key. A dry run does not change the persistent state. If StashDB
+returns multiple exact-name results, provide the intended StashDB UUID or
+profile URL to disambiguate:
 
 ```sh
 python3 scrape_performer_metadata.py --performer-id 3807 --stashdb-id "https://stashdb.org/performers/01a019f3-556a-774f-983e-e729fb7ce1f6"
@@ -231,8 +235,9 @@ the script will use its ID to resolve otherwise-ambiguous name results.
 
 ## Logging and safety
 
-- Logs are written to `logs/metadata_automation.log`; logs are excluded from
-  version control and do not include media titles or API keys.
+- Logs are written to `logs/metadata_automation.log` and excluded from version
+  control. They can contain Performer names, record IDs, tag names, and error
+  details, so review them before sharing. API keys are not intentionally logged.
 - Scenes with `organized=true` are skipped in both full-library and
   single-feature runs.
 - The script never sets or clears the Organized flag.
