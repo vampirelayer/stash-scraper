@@ -97,7 +97,7 @@ TAGS_QUERY = """
 query MetadataAutomationTags($filter: FindFilterType!) {
   findTags(filter: $filter) {
     count
-    tags { id name }
+    tags { id name aliases }
   }
 }
 """

@@ -1,0 +1,9 @@
+.env
+logs/
+output/
+state/
+__pycache__/
+*.py[cod]
+CommunityScripts/
+archive/
+stash.code-workspace

@@ -7,6 +7,7 @@ import argparse
 import os
 import re
 import sys
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -17,7 +18,6 @@ from metadata_common import (
     AutomationError,
     ConfigurationError,
     StashClient,
-    configure_logging,
     is_blank,
     load_dotenv,
     merge_unique,
@@ -30,6 +30,7 @@ from metadata_common import (
     url_has_host,
     image_data_url,
 )
+from metadata_logging import configure_logging
 from performer_scrape_state import (
     PerformerScrapeState,
     has_stash_box_id,
@@ -684,12 +685,30 @@ class PerformerMetadataAutomation:
             if not key:
                 continue
             matches = performer_by_name.get(key, [])
+            if len(matches) > 1:
+                exact_matches = [
+                    performer
+                    for performer in matches
+                    if str(performer.get("name") or "").strip().casefold()
+                    == name.casefold()
+                ]
+                if len(exact_matches) == 1:
+                    matches = exact_matches
             performer: dict[str, Any] | None
             if len(matches) == 1:
                 performer = matches[0]
                 self.performer_update_from_scrape(performer, scraped, endpoint)
             elif len(matches) > 1:
-                LOG.warning("Scene id=%s Performer match ambiguous", scene["id"])
+                candidates = [
+                    f"{performer.get('name')} (id={performer.get('id')})"
+                    for performer in matches
+                ]
+                LOG.warning(
+                    "Scene id=%s Performer %r match ambiguous candidates=%s",
+                    scene["id"],
+                    name,
+                    ", ".join(candidates),
+                )
                 continue
             else:
                 performer = self.create_performer_from_scrape(
@@ -734,9 +753,25 @@ class PerformerMetadataAutomation:
             seen_names.add(key)
             local_matches = performer_by_name.get(key, [])
             if len(local_matches) > 1:
+                exact_matches = [
+                    performer
+                    for performer in local_matches
+                    if str(performer.get("name") or "").strip().casefold()
+                    == name.casefold()
+                ]
+                if len(exact_matches) == 1:
+                    local_matches = exact_matches
+            if len(local_matches) > 1:
+                candidates = [
+                    f"{performer.get('name')} (id={performer.get('id')})"
+                    for performer in local_matches
+                ]
                 LOG.warning(
-                    "Scene id=%s TMDB cast Performer match is ambiguous",
+                    "Scene id=%s TMDB cast Performer %r match is ambiguous "
+                    "candidates=%s",
                     scene["id"],
+                    name,
+                    ", ".join(candidates),
                 )
                 continue
 
@@ -912,6 +947,44 @@ class PerformerMetadataAutomation:
                     provider,
                     error,
                 )
+                if provider == "GEVI":
+                    gevi_url = next(
+                        (
+                            str(url)
+                            for url in target.get("urls") or []
+                            if url_has_host(url, "gayeroticvideoindex.com")
+                        ),
+                        "",
+                    )
+                    if gevi_url:
+                        LOG.info(
+                            "Performer id=%s provider=GEVI name scrape failed; "
+                            "trying saved profile URL",
+                            performer["id"],
+                        )
+                        try:
+                            profile = self.performer_provider_profile(
+                                provider, {"urls": [gevi_url]}
+                            )
+                        except AutomationError as profile_error:
+                            LOG.error(
+                                "Performer id=%s provider=GEVI profile failed: %s",
+                                performer["id"],
+                                profile_error,
+                            )
+                        else:
+                            if normalize_name(profile.get("name")) == normalize_name(name):
+                                self.performer_update_from_scrape(
+                                    target,
+                                    profile,
+                                    None,
+                                )
+                            else:
+                                LOG.info(
+                                    "Performer id=%s provider=GEVI saved URL result "
+                                    "name mismatch",
+                                    performer["id"],
+                                )
                 continue
             LOG.info(
                 "Performer id=%s provider=%s result=%s",
@@ -997,7 +1070,7 @@ def select_performer(
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     load_dotenv()
-    configure_logging()
+    configure_logging(Path(__file__).resolve().parent / "logs")
     base_url = os.environ.get("STASH_URL", "").strip()
     api_key = os.environ.get("STASH_API_KEY", "").strip()
     if not base_url or not api_key:

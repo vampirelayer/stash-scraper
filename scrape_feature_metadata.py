@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from html.parser import HTMLParser
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import unicodedata
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -25,8 +27,10 @@ from scrape_performer_metadata import (
     merge_stash_ids,
 )
 from performer_scrape_state import PerformerScrapeState
+from metadata_logging import configure_logging
 
 ROOT = Path(__file__).resolve().parent
+TITLE_EQUIVALENCES_PATH = ROOT / "title_equivalences.json"
 FEATURES_PATH = "/data/features"
 STASHDB_DOMAIN = "stashdb.org"
 TPDB_DOMAINS = ("theporndb.net", "theporndb.com")
@@ -34,9 +38,11 @@ GROUP_PROVIDER_DOMAINS = {
     "GEVI": ("gayeroticvideoindex.com",),
     "GayAdultEmpire": ("gayadultempire.com", "gaydvdempire.com"),
     "TMDB": ("themoviedb.org", "tmdb.org"),
+    "TPDB": TPDB_DOMAINS,
 }
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 IMAGE_MIN_BYTES = 512
+MAX_GAE_SEARCH_BYTES = 5 * 1024 * 1024
 LOG = logging.getLogger("stash_metadata_automation")
 
 SCENES_QUERY = """
@@ -50,7 +56,8 @@ query MetadataAutomationScenes($filter: FindFilterType!) {
       studio { id name }
       groups {
         group {
-          id name aliases date urls synopsis front_image_path studio { id name }
+          id name aliases duration date urls synopsis
+          front_image_path back_image_path studio { id name }
           tags { id name }
         }
         scene_index
@@ -68,7 +75,8 @@ query MetadataAutomationGroups($filter: FindFilterType!) {
   findGroups(filter: $filter) {
     count
     groups {
-      id name aliases date director synopsis urls front_image_path studio { id name }
+      id name aliases duration date director synopsis urls
+      front_image_path back_image_path studio { id name }
       tags { id name }
     }
   }
@@ -126,6 +134,7 @@ query MetadataAutomationScrapeScene(
 ) {
   scrapeSingleScene(source: $source, input: $input) {
     title code details director urls date production_date image remote_site_id
+    studio { name }
     tags { name }
     performers {
       stored_id remote_site_id name disambiguation gender urls birthdate ethnicity country
@@ -140,7 +149,7 @@ query MetadataAutomationScrapeScene(
 GROUP_URL_SCRAPE_QUERY = """
 query MetadataAutomationScrapeGroupURL($url: String!) {
   scrapeGroupURL(url: $url) {
-    stored_id name aliases date director urls synopsis front_image back_image
+    stored_id name aliases duration date director urls synopsis front_image back_image
     tags { name }
   }
 }
@@ -149,7 +158,8 @@ query MetadataAutomationScrapeGroupURL($url: String!) {
 SCENE_URL_SCRAPE_QUERY = """
 query MetadataAutomationScrapeSceneURL($url: String!) {
   scrapeSceneURL(url: $url) {
-    title director date production_date
+    title director date production_date image studio { name }
+    tags { name }
     performers {
       stored_id remote_site_id name disambiguation gender urls birthdate ethnicity country
       eye_color hair_color height measurements fake_tits penis_length circumcised
@@ -172,19 +182,6 @@ def load_dotenv(path: Path = ROOT / ".env") -> None:
         if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
             value = value[1:-1]
         os.environ.setdefault(key, value)
-
-
-def configure_logging() -> None:
-    log_dir = ROOT / "logs"
-    log_dir.mkdir(exist_ok=True)
-    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
-    file_handler = logging.FileHandler(log_dir / "metadata_automation.log", encoding="utf-8")
-    file_handler.setFormatter(formatter)
-    stream_handler = logging.StreamHandler()
-    stream_handler.setFormatter(formatter)
-    LOG.setLevel(logging.INFO)
-    LOG.addHandler(file_handler)
-    LOG.addHandler(stream_handler)
 
 
 def normalize_name(value: Any) -> str:
@@ -211,6 +208,143 @@ def select_exact_match(
     return None, "no_exact_match" if candidates else "no_results"
 
 
+def title_search_query(value: Any) -> str:
+    title = str(value or "").strip()
+    title = re.sub(r"\s+part\s+1$", " 1", title, flags=re.IGNORECASE)
+    return title[:-1].rstrip() if title.endswith("1") else title
+
+
+def _title_match_base_key(value: Any) -> str:
+    title = title_search_query(value)
+    leading_article = re.fullmatch(r"the\s+(.+)", title, re.IGNORECASE)
+    trailing_article = re.fullmatch(r"(.+?),\s*the", title, re.IGNORECASE)
+    if leading_article:
+        title = leading_article.group(1)
+    elif trailing_article:
+        title = trailing_article.group(1)
+    return normalize_name(title)
+
+
+def load_title_equivalences(
+    path: Path = TITLE_EQUIVALENCES_PATH,
+) -> dict[str, str]:
+    if not path.is_file():
+        return {}
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ConfigurationError(
+            f"Unable to read title equivalences from {path}: {error}"
+        ) from None
+    if not isinstance(config, dict) or not isinstance(
+        config.get("equivalences", []), list
+    ):
+        raise ConfigurationError(
+            f"Invalid title equivalences in {path}: expected an 'equivalences' list"
+        )
+
+    equivalence_sets: list[set[str]] = []
+    for index, values in enumerate(config.get("equivalences", []), start=1):
+        if not isinstance(values, list) or not all(
+            isinstance(value, str) for value in values
+        ):
+            raise ConfigurationError(
+                f"Invalid title equivalences in {path}: rule {index} must be a list of strings"
+            )
+        normalized = {_title_match_base_key(value) for value in values}
+        normalized.discard("")
+        if len(normalized) < 2:
+            raise ConfigurationError(
+                f"Invalid title equivalences in {path}: rule {index} must "
+                "contain at least two distinct titles"
+            )
+        merged = set(normalized)
+        remaining: list[set[str]] = []
+        for existing in equivalence_sets:
+            if merged & existing:
+                merged.update(existing)
+            else:
+                remaining.append(existing)
+        equivalence_sets = [*remaining, merged]
+
+    return {key: min(group) for group in equivalence_sets for key in group}
+
+
+@lru_cache(maxsize=1)
+def configured_title_equivalences() -> dict[str, str]:
+    return load_title_equivalences()
+
+
+def title_match_key(
+    value: Any, equivalences: dict[str, str] | None = None
+) -> str:
+    key = _title_match_base_key(value)
+    equivalence_map = (
+        configured_title_equivalences() if equivalences is None else equivalences
+    )
+    return equivalence_map.get(key, key)
+
+
+def select_title_match(
+    candidates: list[dict[str, Any]],
+    target: str,
+    field: str,
+    equivalences: dict[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    normalized_target = title_match_key(target, equivalences)
+    if not normalized_target:
+        return None, "missing_query"
+    matches = [
+        item
+        for item in candidates
+        if isinstance(item, dict)
+        and title_match_key(item.get(field), equivalences) == normalized_target
+    ]
+    if len(matches) == 1:
+        return matches[0], (
+            "exact"
+            if normalize_name(matches[0].get(field)) == normalize_name(target)
+            else "normalized_title"
+        )
+    if len(matches) > 1:
+        return None, "ambiguous"
+    return None, "no_exact_match" if candidates else "no_results"
+
+
+def select_scene_title_match(
+    candidates: list[dict[str, Any]],
+    target: str,
+    field: str,
+    studio_name: str,
+) -> tuple[dict[str, Any] | None, str]:
+    selected, status = select_title_match(candidates, target, field)
+    if not studio_name or status in ("no_exact_match", "no_results", "missing_query"):
+        return selected, status
+
+    title_matches = [
+        item
+        for item in candidates
+        if isinstance(item, dict)
+        and title_match_key(item.get(field)) == title_match_key(target)
+    ]
+    studio_matches = [
+        item
+        for item in title_matches
+        if title_match_key((item.get("studio") or {}).get("name"))
+        == title_match_key(studio_name)
+    ]
+    if len(studio_matches) == 1:
+        return studio_matches[0], "studio_match"
+    if len(studio_matches) > 1:
+        return None, "ambiguous"
+    if len(title_matches) == 1:
+        candidate_studio = (title_matches[0].get("studio") or {}).get("name")
+        if candidate_studio:
+            return None, "studio_mismatch"
+        return selected, status
+    return None, status
+
+
 def merge_unique(values: list[str] | None, additions: list[str] | None) -> list[str]:
     merged: list[str] = []
     seen: set[str] = set()
@@ -232,6 +366,8 @@ def group_urls_for_provider(urls: list[str], provider: str) -> list[str]:
         hostname = (parsed.hostname or "").casefold()
         if parsed.scheme not in ("http", "https"):
             continue
+        if provider == "TPDB" and not parsed.path.casefold().startswith("/movies/"):
+            continue
         if any(hostname == domain or hostname.endswith("." + domain) for domain in domains):
             matching_urls.append(url)
     return matching_urls
@@ -240,7 +376,7 @@ def group_urls_for_provider(urls: list[str], provider: str) -> list[str]:
 def group_urls_from_scene_result(
     scene_result: dict[str, Any], group_name: str
 ) -> list[str]:
-    group, _status = select_exact_match(
+    group, _status = select_title_match(
         scene_result.get("groups") or [], group_name, "name"
     )
     if not group:
@@ -344,6 +480,25 @@ def parse_float(value: Any) -> float | None:
     return float(match.group(0)) if match else None
 
 
+def parse_duration_seconds(value: Any) -> int | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) > 3:
+        return None
+    try:
+        components = [int(part) for part in parts]
+    except ValueError:
+        return None
+    if any(component < 0 for component in components):
+        return None
+    total = 0
+    for component in components:
+        total = total * 60 + component
+    return total
+
+
 def parse_height_cm(value: Any) -> int | None:
     text = str(value or "").strip().casefold()
     cm = re.search(r"(\d+(?:\.\d+)?)\s*cm\b", text)
@@ -398,11 +553,109 @@ def url_has_host(value: Any, domain: str) -> bool:
     return hostname == domain or hostname.endswith(f".{domain}")
 
 
+def gae_candidate_title_matches(
+    candidate: dict[str, Any],
+    target: str,
+    field: str,
+    studio_name: str,
+) -> bool:
+    candidate_title = str(candidate.get(field) or "").strip()
+    if title_match_key(candidate_title) == title_match_key(target):
+        return True
+    studio_suffix = re.fullmatch(r"(.+?)\s+\(([^()]*)\)", candidate_title)
+    if (
+        studio_name
+        and studio_suffix
+        and title_match_key(studio_suffix.group(1)) == title_match_key(target)
+        and title_match_key(studio_suffix.group(2)) == title_match_key(studio_name)
+    ):
+        candidate[field] = studio_suffix.group(1).strip()
+        if not (candidate.get("studio") or {}).get("name"):
+            candidate["_gae_listing_studio"] = studio_suffix.group(2).strip()
+        return True
+    return False
+
+
+def gae_candidate_identity_keys(candidate: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    image_url = str(candidate.get("image") or "")
+    product_id = re.search(
+        r"/movie/(\d+)(?:/|$)", urllib.parse.urlsplit(image_url).path
+    )
+    if product_id:
+        keys.append(f"image:{product_id.group(1)}")
+
+    urls = merge_unique(
+        candidate.get("urls"),
+        [candidate["url"]] if candidate.get("url") else [],
+    )
+    for url in urls:
+        path = urllib.parse.urlsplit(url).path
+        slug = path.rsplit("/", 1)[-1].casefold()
+        slug = re.sub(r"(?:-gay)?-porn-(?:movies|videos)\.html$", "", slug)
+        if slug:
+            keys.append(f"slug:{slug}")
+    return list(dict.fromkeys(keys))
+
+
+def gae_candidate_display_key(candidate: dict[str, Any]) -> str:
+    title = str(candidate.get("title") or "").strip()
+    studio_suffix = re.fullmatch(r"(.+?)\s+\(([^()]*)\)", title)
+    if not studio_suffix:
+        return ""
+    return (
+        f"{title_match_key(studio_suffix.group(1))}:"
+        f"{title_match_key(studio_suffix.group(2))}"
+    )
+
+
+class GayAdultEmpireSearchParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.candidates: list[dict[str, str]] = []
+        self.active_candidate: dict[str, str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if (
+            tag == "a"
+            and self.active_candidate is None
+            and "boxcover" in (attributes.get("class") or "").split()
+        ):
+            title = str(attributes.get("aria-label") or "").strip()
+            title = re.sub(r"^View\s+", "", title, flags=re.IGNORECASE)
+            self.active_candidate = {
+                "title": title,
+                "url": str(attributes.get("href") or "").strip(),
+                "image": "",
+            }
+        elif tag == "img" and self.active_candidate is not None:
+            if not self.active_candidate["title"]:
+                title = str(attributes.get("title") or attributes.get("alt") or "")
+                title = re.sub(r"\s+Boxcover$", "", title.strip(), flags=re.IGNORECASE)
+                self.active_candidate["title"] = title
+            self.active_candidate["image"] = str(attributes.get("src") or "").strip()
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self.active_candidate is not None:
+            candidate = self.active_candidate
+            if candidate["title"] and candidate["url"]:
+                candidate["url"] = urllib.parse.urljoin(
+                    "https://www.gaydvdempire.com/", candidate["url"]
+                )
+                candidate["image"] = urllib.parse.urljoin(
+                    "https://www.gaydvdempire.com/", candidate["image"]
+                )
+                self.candidates.append(candidate)
+            self.active_candidate = None
+
+
 class MetadataAutomation(PerformerMetadataAutomation):
     def __init__(self, client: StashClient, apply: bool = False) -> None:
         super().__init__(client, apply)
         self.tmdb_api_key = os.environ.get("TMDB_API_KEY", "").strip()
         self.gayadultempire_scene_scraper = ""
+        self.tpdb_group_scraper = ""
         self.tags_by_name: dict[str, str] = {}
         self.provider_configuration()
 
@@ -424,6 +677,10 @@ class MetadataAutomation(PerformerMetadataAutomation):
         for provider in ("GEVI", "GayAdultEmpire", "TMDB"):
             if not scraper_id(group_scrapers, provider):
                 missing.append(f"{provider} Group scraper")
+        self.tpdb_group_scraper = (
+            scraper_id(group_scrapers, "TPDB")
+            or scraper_id(group_scrapers, "ThePornDB")
+        )
         self.gayadultempire_scene_scraper = scraper_id(
             scene_scrapers, "GayAdultEmpire"
         )
@@ -439,11 +696,16 @@ class MetadataAutomation(PerformerMetadataAutomation):
             )
 
     def load_tags(self) -> None:
-        self.tags_by_name = {
-            str(tag.get("name") or "").casefold(): str(tag.get("id") or "")
-            for tag in self.client.tags()
-            if tag.get("name") and tag.get("id")
-        }
+        self.tags_by_name = {}
+        for tag in self.client.tags():
+            tag_id = str(tag.get("id") or "")
+            if not tag_id:
+                continue
+            names = [tag.get("name"), *(tag.get("aliases") or [])]
+            for name in names:
+                key = str(name or "").strip().casefold()
+                if key:
+                    self.tags_by_name.setdefault(key, tag_id)
 
     def ensure_tag(self, name: str) -> str | None:
         existing = self.tags_by_name.get(name.casefold())
@@ -471,13 +733,14 @@ class MetadataAutomation(PerformerMetadataAutomation):
         kind: str,
         scene_id: str = "",
         studio_name: str = "",
+        match_query: str = "",
     ) -> list[dict[str, Any]]:
         if kind != "scene":
             return super().scrape_candidates(query, source, kind)
         if source.get("tmdb_api"):
-            if studio_name:
-                return self.tmdb_scene_candidates(query, studio_name)
-            return self.tmdb_scene_candidates(query)
+            return self.tmdb_scene_candidates(
+                query, studio_name, match_query or query
+            )
         result_name = "scrapeSingleScene"
         gql = SCENE_SCRAPE_QUERY
         input_data = {"query": query}
@@ -495,8 +758,156 @@ class MetadataAutomation(PerformerMetadataAutomation):
             return [item for item in result if isinstance(item, dict)]
         return []
 
+    def gayadultempire_dvd_scene_candidates(
+        self, query: str
+    ) -> list[dict[str, Any]]:
+        search_url = (
+            "https://www.gaydvdempire.com/dvd/search?"
+            + urllib.parse.urlencode({"q": query})
+        )
+        request = urllib.request.Request(
+            search_url,
+            headers={
+                "Accept": "text/html",
+                "Cookie": "ageConfirmed=true",
+                "User-Agent": "StashMetadataAutomation/1.0",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                final_url = response.geturl()
+                payload = response.read(MAX_GAE_SEARCH_BYTES + 1)
+        except urllib.error.HTTPError as error:
+            raise AutomationError(
+                f"GayDVD Empire DVD search HTTP {error.code}"
+            ) from None
+        except urllib.error.URLError as error:
+            raise AutomationError(
+                f"GayDVD Empire DVD search network error: {error.reason}"
+            ) from None
+        except TimeoutError:
+            raise AutomationError("GayDVD Empire DVD search timed out") from None
+
+        if len(payload) > MAX_GAE_SEARCH_BYTES:
+            raise AutomationError("GayDVD Empire DVD search page exceeds 5 MiB")
+        html = payload.decode("utf-8", errors="replace")
+        if "ageconfirmation" in final_url.casefold() or "Confirm You are Over 18" in html:
+            raise AutomationError("GayDVD Empire DVD search returned the age-confirmation page")
+
+        parser = GayAdultEmpireSearchParser()
+        parser.feed(html)
+        return parser.candidates
+
+    def gayadultempire_scene_candidates(
+        self,
+        query: str,
+        source: dict[str, Any],
+        scene_id: str,
+        studio_name: str,
+        match_query: str,
+    ) -> list[dict[str, Any]]:
+        errors: list[str] = []
+        vod_candidates: list[dict[str, Any]] = []
+        dvd_candidates: list[dict[str, Any]] = []
+        try:
+            vod_candidates = self.scrape_candidates(
+                query,
+                source,
+                "scene",
+                scene_id=scene_id,
+                studio_name=studio_name,
+                match_query=match_query,
+            )
+        except AutomationError as error:
+            errors.append(f"VOD search failed: {error}")
+        LOG.info(
+            "Scene id=%s GAE catalog=VOD query=%r candidates=%d",
+            scene_id,
+            query,
+            len(vod_candidates),
+        )
+        try:
+            dvd_candidates = self.gayadultempire_dvd_scene_candidates(query)
+        except AutomationError as error:
+            errors.append(f"DVD search failed: {error}")
+        LOG.info(
+            "Scene id=%s GAE catalog=DVD query=%r candidates=%d",
+            scene_id,
+            query,
+            len(dvd_candidates),
+        )
+        if errors:
+            raise AutomationError(
+                "GayAdultEmpire catalog search incomplete: " + "; ".join(errors)
+            )
+
+        for candidate in dvd_candidates:
+            candidate["_gae_catalog"] = "DVD"
+        for candidate in vod_candidates:
+            candidate["_gae_catalog"] = "VOD"
+
+        candidates: list[dict[str, Any]] = []
+        identity_indexes: dict[str, int] = {}
+        for candidate in [*dvd_candidates, *vod_candidates]:
+            urls = merge_unique(
+                candidate.get("urls"),
+                [candidate["url"]] if candidate.get("url") else [],
+            )
+            identity_keys = gae_candidate_identity_keys(candidate)
+            existing_index = next(
+                (
+                    identity_indexes[key]
+                    for key in identity_keys
+                    if key in identity_indexes
+                ),
+                None,
+            )
+            catalog = str(candidate.get("_gae_catalog") or "")
+            display_key = gae_candidate_display_key(candidate)
+            if existing_index is None and catalog and display_key:
+                existing_index = next(
+                    (
+                        index
+                        for index, existing in enumerate(candidates)
+                        if catalog
+                        not in (existing.get("_gae_catalogs") or [])
+                        and display_key == gae_candidate_display_key(existing)
+                    ),
+                    None,
+                )
+            if existing_index is None:
+                existing_index = len(candidates)
+                candidate_urls = merge_unique(
+                    candidate.get("urls"),
+                    [candidate["url"]] if candidate.get("url") else [],
+                )
+                if candidate_urls:
+                    candidate["urls"] = candidate_urls
+                    candidate["url"] = candidate_urls[0]
+                candidate["_gae_catalogs"] = [catalog] if catalog else []
+                candidates.append(candidate)
+                for key in identity_keys:
+                    identity_indexes[key] = existing_index
+                continue
+
+            existing = candidates[existing_index]
+            merged_urls = merge_unique(existing.get("urls"), urls)
+            existing["urls"] = merged_urls
+            if merged_urls:
+                existing["url"] = merged_urls[0]
+            if not existing.get("image") and candidate.get("image"):
+                existing["image"] = candidate["image"]
+            if catalog and catalog not in (existing.get("_gae_catalogs") or []):
+                existing.setdefault("_gae_catalogs", []).append(catalog)
+            for key in identity_keys:
+                identity_indexes[key] = existing_index
+        for candidate in candidates:
+            candidate.pop("_gae_catalog", None)
+            candidate.pop("_gae_catalogs", None)
+        return candidates
+
     def tmdb_scene_candidates(
-        self, query: str, studio_name: str = ""
+        self, query: str, studio_name: str = "", match_query: str = ""
     ) -> list[dict[str, Any]]:
         if not self.tmdb_api_key:
             raise ConfigurationError("Set TMDB_API_KEY in .env for the direct Scene fallback")
@@ -535,12 +946,22 @@ class MetadataAutomation(PerformerMetadataAutomation):
         if not isinstance(results, list):
             raise AutomationError("TMDB API response has no results list")
         candidates: list[dict[str, Any]] = []
+        adult_result_count = 0
+        non_adult_titles: list[str] = []
         for item in results:
             if not isinstance(item, dict):
                 continue
+            if item.get("adult") is True:
+                adult_result_count += 1
+            else:
+                title = str(item.get("title") or "").strip()
+                if title:
+                    non_adult_titles.append(title)
             candidate = tmdb_scene_candidate(item)
             if candidate is not None:
-                if studio_name and normalize_name(candidate["title"]) == normalize_name(query):
+                if studio_name and title_match_key(candidate["title"]) == title_match_key(
+                    match_query or query
+                ):
                     try:
                         if not self.tmdb_movie_has_studio(
                             candidate["tmdb_id"], studio_name
@@ -560,6 +981,15 @@ class MetadataAutomation(PerformerMetadataAutomation):
                         )
                         continue
                 candidates.append(candidate)
+        if not candidates:
+            LOG.info(
+                "TMDB query=%r search_results=%d adult_results=%d "
+                "non_adult_titles=%r",
+                query,
+                len(results),
+                adult_result_count,
+                non_adult_titles,
+            )
         return candidates
 
     def tmdb_movie_has_studio(self, tmdb_id: str, studio_name: str) -> bool:
@@ -593,10 +1023,10 @@ class MetadataAutomation(PerformerMetadataAutomation):
             raise AutomationError(
                 "TMDB movie details response has no production companies list"
             )
-        studio_key = normalize_name(studio_name)
+        studio_key = title_match_key(studio_name)
         return any(
             isinstance(company, dict)
-            and normalize_name(company.get("name")) == studio_key
+            and title_match_key(company.get("name")) == studio_key
             for company in companies
         )
 
@@ -674,6 +1104,144 @@ class MetadataAutomation(PerformerMetadataAutomation):
             return [item for item in result if isinstance(item, dict)]
         return []
 
+    def select_gae_scene_match(
+        self,
+        candidates: list[dict[str, Any]],
+        target: str,
+        field: str,
+        studio_name: str,
+        scene_id: str,
+    ) -> tuple[dict[str, Any] | None, str]:
+        title_key = title_match_key(target)
+        studio_key = title_match_key(studio_name)
+        matching_titles = [
+            candidate
+            for candidate in candidates
+            if isinstance(candidate, dict)
+            and gae_candidate_title_matches(
+                candidate, target, field, studio_name
+            )
+        ]
+        if not matching_titles:
+            return select_title_match(candidates, target, field)
+        if not studio_name:
+            return select_title_match(candidates, target, field)
+
+        def metadata_status(candidate: dict[str, Any]) -> str:
+            candidate_studio = str(
+                (candidate.get("studio") or {}).get("name")
+                or candidate.get("_gae_listing_studio")
+                or ""
+            ).strip()
+            if not candidate_studio:
+                return "unknown"
+            return (
+                "match"
+                if title_match_key(candidate_studio) == studio_key
+                else "mismatch"
+            )
+
+        candidate_statuses: dict[int, str] = {}
+        detail_cache: dict[str, list[dict[str, Any]]] = {}
+        for candidate in matching_titles:
+            status = metadata_status(candidate)
+            has_missing_metadata = not (candidate.get("studio") or {}).get("name")
+            if status == "mismatch" or (status == "match" and not has_missing_metadata):
+                candidate_statuses[id(candidate)] = status
+                continue
+
+            urls_value = candidate.get("urls")
+            candidate_urls = (
+                [url for url in urls_value if isinstance(url, str)]
+                if isinstance(urls_value, list)
+                else []
+            )
+            if isinstance(candidate.get("url"), str):
+                candidate_urls.append(candidate["url"])
+            gae_urls = group_urls_for_provider(candidate_urls, "GayAdultEmpire")
+            for url in gae_urls:
+                url_key = url.rstrip("/").casefold()
+                if url_key not in detail_cache:
+                    try:
+                        detail_cache[url_key] = self.scrape_scene_url_candidates(url)
+                    except AutomationError as error:
+                        LOG.error(
+                            "Scene id=%s GAE candidate URL scrape failed url=%s: %s",
+                            scene_id,
+                            url,
+                            error,
+                        )
+                        detail_cache[url_key] = []
+                details = detail_cache[url_key]
+                matching_details = [
+                    detail
+                    for detail in details
+                    if title_match_key(detail.get(field)) == title_key
+                ]
+                if details and not matching_details:
+                    candidate_statuses[id(candidate)] = "mismatch"
+                    break
+                detail_statuses = [
+                    metadata_status(detail) for detail in matching_details
+                ]
+                LOG.info(
+                    "Scene id=%s GAE candidate URL=%s title_matches=%d "
+                    "studios=%r metadata=%r",
+                    scene_id,
+                    url,
+                    len(matching_details),
+                    [
+                        str((detail.get("studio") or {}).get("name") or "")
+                        for detail in matching_details
+                    ],
+                    detail_statuses,
+                )
+                if any(status == "match" for status in detail_statuses):
+                    matching_detail = next(
+                        detail
+                        for detail, status in zip(matching_details, detail_statuses)
+                        if status == "match"
+                    )
+                    candidate["studio"] = matching_detail.get("studio")
+                    candidate["date"] = matching_detail.get("date")
+                    candidate["production_date"] = matching_detail.get(
+                        "production_date"
+                    )
+                    candidate_statuses[id(candidate)] = "match"
+                    break
+                if "mismatch" in detail_statuses:
+                    candidate_statuses[id(candidate)] = "mismatch"
+                    break
+            else:
+                candidate_statuses[id(candidate)] = status
+
+        matches = [
+            candidate
+            for candidate in matching_titles
+            if candidate_statuses.get(id(candidate)) == "match"
+        ]
+        unknowns = [
+            candidate
+            for candidate in matching_titles
+            if candidate_statuses.get(id(candidate), "unknown") == "unknown"
+        ]
+        if len(matches) == 1:
+            if unknowns:
+                LOG.info(
+                    "Scene id=%s GAE selected unique Studio match despite "
+                    "%d unresolved same-title candidate(s)",
+                    scene_id,
+                    len(unknowns),
+                )
+            return matches[0], "studio_match"
+        if not matches and len(matching_titles) == 1 and unknowns:
+            return matching_titles[0], select_title_match(
+                candidates, target, field
+            )[1]
+        if not matches and len(matching_titles) == 1:
+            return None, "studio_mismatch"
+        return None, "ambiguous"
+
     def matching_results(
         self,
         entity: str,
@@ -691,25 +1259,100 @@ class MetadataAutomation(PerformerMetadataAutomation):
                     "falling back to GEVI"
                 )
                 continue
+            search_query = title_search_query(name) if entity == "scene" else name
             try:
-                candidates = self.scrape_candidates(
-                    name,
-                    source,
-                    entity,
-                    scene_id=scene_id,
-                    studio_name=studio_name,
-                )
+                if entity == "scene" and provider_name == "GayAdultEmpire":
+                    candidates = self.gayadultempire_scene_candidates(
+                        search_query,
+                        source,
+                        scene_id,
+                        studio_name,
+                        name,
+                    )
+                else:
+                    candidates = self.scrape_candidates(
+                        search_query,
+                        source,
+                        entity,
+                        scene_id=scene_id,
+                        studio_name=studio_name,
+                        match_query=name if entity == "scene" else "",
+                    )
             except AutomationError as error:
-                LOG.error("%s provider=%s failed: %s", entity, provider_name, error)
+                LOG.error(
+                    "%s provider=%s query=%r failed: %s",
+                    entity,
+                    provider_name,
+                    search_query,
+                    error,
+                )
                 continue
-            selected, status = select_exact_match(candidates, name, field)
+            if entity == "scene":
+                selected, status = (
+                    self.select_gae_scene_match(
+                        candidates,
+                        name,
+                        field,
+                        studio_name,
+                        scene_id,
+                    )
+                    if provider_name == "GayAdultEmpire"
+                    else select_title_match(candidates, name, field)
+                )
+                title_matched_candidates = [
+                    candidate
+                    for candidate in candidates
+                    if isinstance(candidate, dict)
+                    and gae_candidate_title_matches(
+                        candidate, name, field, studio_name
+                    )
+                ]
+                exact_title_candidates = [
+                    {
+                        "title": str(candidate.get(field) or ""),
+                        "studio": str(
+                            (candidate.get("studio") or {}).get("name")
+                            or candidate.get("_gae_listing_studio")
+                            or ""
+                        ),
+                    }
+                    for candidate in title_matched_candidates
+                ]
+                if (
+                    provider_name == "GayAdultEmpire"
+                    and candidates
+                    and not exact_title_candidates
+                ):
+                    LOG.info(
+                        "scene provider=%s unmatched_candidate_titles=%r",
+                        provider_name,
+                        [
+                            str(candidate.get(field) or "")
+                            for candidate in candidates
+                            if isinstance(candidate, dict) and candidate.get(field)
+                        ],
+                    )
+                LOG.info(
+                    "scene provider=%s query=%r search_candidates=%d "
+                    "exact_title_candidates=%r target_studio=%r",
+                    provider_name,
+                    search_query,
+                    len(candidates),
+                    exact_title_candidates,
+                    studio_name,
+                )
+            else:
+                selected, status = select_exact_match(candidates, name, field)
             LOG.info(
-                "%s provider=%s candidates=%d result=%s",
+                "%s provider=%s query=%r candidates=%d result=%s",
                 entity,
                 provider_name,
+                search_query,
                 len(candidates),
                 status,
             )
+            if selected:
+                yield selected, provider_name, source
             if entity == "performer" and provider_name == "StashDB" and status == "ambiguous":
                 skip_tpdb = True
                 LOG.warning(
@@ -717,22 +1360,24 @@ class MetadataAutomation(PerformerMetadataAutomation):
                     "skipping TPDB and falling back to GEVI",
                     name,
                 )
-            if selected:
-                yield selected, provider_name, source
 
     def scene_providers(self) -> list[tuple[str, dict[str, Any]]]:
         return [
-            ("StashDB", {"stash_box_endpoint": self.stashdb_endpoint}),
-            ("TPDB", {"stash_box_endpoint": self.tpdb_endpoint}),
             (
                 "GayAdultEmpire",
                 {"scraper_id": self.gayadultempire_scene_scraper},
             ),
+            # Disabled for feature Scenes: these catalogs are scene-focused.
+            # ("StashDB", {"stash_box_endpoint": self.stashdb_endpoint}),
+            # ("TPDB", {"stash_box_endpoint": self.tpdb_endpoint}),
             ("TMDB", {"tmdb_api": True}),
         ]
 
     def group_providers(self) -> list[str]:
-        return ["GEVI", "GayAdultEmpire", "TMDB"]
+        providers = ["GEVI", "GayAdultEmpire", "TMDB"]
+        if getattr(self, "tpdb_group_scraper", ""):
+            providers.append("TPDB")
+        return providers
 
     def ensure_scene_tag(self, scene: dict[str, Any], tag_name: str) -> None:
         tag_id = self.ensure_tag(tag_name)
@@ -810,10 +1455,21 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 existing_ids.add(tag_id)
 
     def ensure_studio(self, name: str, studios: list[dict[str, Any]]) -> dict[str, Any] | None:
-        matches = [
+        literal_matches = [
             studio
             for studio in studios
             if normalize_name(studio.get("name")) == normalize_name(name)
+        ]
+        if len(literal_matches) == 1:
+            return literal_matches[0]
+        if len(literal_matches) > 1:
+            LOG.warning("Studio name match is ambiguous; preserving current metadata")
+            return None
+
+        matches = [
+            studio
+            for studio in studios
+            if title_match_key(studio.get("name")) == title_match_key(name)
         ]
         if len(matches) == 1:
             return matches[0]
@@ -904,7 +1560,12 @@ class MetadataAutomation(PerformerMetadataAutomation):
         ).get("groupUpdate")
         if not result:
             raise AutomationError(f"Stash did not update Group {group_id} ({action})")
-        LOG.info("Updated Group id=%s action=%s", group_id, action)
+        LOG.info(
+            "Updated Group id=%s action=%s fields=%s",
+            group_id,
+            action,
+            sorted(set(input_data) - {"id"}),
+        )
 
     def find_or_create_group(
         self, scene: dict[str, Any], groups: list[dict[str, Any]], query_name: str
@@ -919,7 +1580,7 @@ class MetadataAutomation(PerformerMetadataAutomation):
         matches = [
             group
             for group in groups
-            if normalize_name(group.get("name")) == normalize_name(query_name)
+            if title_match_key(group.get("name")) == title_match_key(query_name)
         ]
         if len(matches) == 1:
             group = matches[0]
@@ -941,18 +1602,22 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 "name": query_name,
                 "urls": [],
                 "front_image_path": "",
+                "back_image_path": "",
+                "duration": None,
             }
             groups.append(group)
         else:
             group = self.client.graphql(
                 "mutation MetadataAutomationCreateGroup($input: GroupCreateInput!) { "
-                "groupCreate(input: $input) { id name aliases date director synopsis urls front_image_path } }",
+                "groupCreate(input: $input) { id name aliases duration date director synopsis urls front_image_path back_image_path } }",
                 {"input": {"name": query_name}},
             ).get("groupCreate")
             if not group or not group.get("id"):
                 raise AutomationError(f"Stash did not create a Group for Scene {scene['id']}")
             group.setdefault("urls", [])
             group.setdefault("front_image_path", "")
+            group.setdefault("back_image_path", "")
+            group.setdefault("duration", None)
             groups.append(group)
             LOG.info("Created feature Group id=%s", group["id"])
         relation_list = [
@@ -987,7 +1652,19 @@ class MetadataAutomation(PerformerMetadataAutomation):
         found_provider = False
         performers_resolved = bool(scene.get("performers"))
         scraped_scene_tags: dict[str, dict[str, str]] = {}
+        gae_matched = False
+        tmdb_cast_candidate: dict[str, Any] | None = None
+        gae_url_cast_available = False
         studio_name = str((scene.get("studio") or {}).get("name") or "").strip()
+
+        def metadata_complete() -> bool:
+            return (
+                not missing_title
+                and not missing_cover
+                and performers_resolved
+                and (not discover_group_urls or group_urls)
+            )
+
         for selected, provider, source in self.matching_results(
             "scene",
             query_name,
@@ -997,6 +1674,8 @@ class MetadataAutomation(PerformerMetadataAutomation):
             studio_name=studio_name,
         ):
             found_provider = True
+            if provider == "GayAdultEmpire":
+                gae_matched = True
             scraped_scene_tags.update(
                 self.resolve_scraped_tags(
                     selected.get("tags") or [],
@@ -1028,28 +1707,27 @@ class MetadataAutomation(PerformerMetadataAutomation):
                     LOG.error("Scene id=%s cover image skipped: %s", scene["id"], error)
                 else:
                     missing_cover = False
-            remote_id = str(selected.get("remote_site_id") or "").strip()
-            if provider == "StashDB" and remote_id and not stash_id_for(scene, STASHDB_DOMAIN):
-                update["stash_ids"] = merge_stash_ids(
-                    scene.get("stash_ids"),
-                    self.stashdb_endpoint,
-                    remote_id,
+            if provider == "TMDB" and not gae_matched:
+                tmdb_cast_candidate = selected
+            elif selected.get("performers") and (
+                provider == "GayAdultEmpire" or not performers_resolved
+            ):
+                scraped_performers = selected.get("performers") or []
+                performer_names = [
+                    str(performer.get("name") or "").strip()
+                    for performer in scraped_performers
+                    if isinstance(performer, dict) and performer.get("name")
+                ]
+                LOG.info(
+                    "Scene id=%s provider=%s performers=%d names=%r",
+                    scene["id"],
+                    provider,
+                    len(scraped_performers),
+                    performer_names,
                 )
-            if provider == "TMDB" and not performers_resolved:
-                try:
-                    cast_names = self.tmdb_scene_performers(selected)
-                except AutomationError as error:
-                    LOG.error("Scene id=%s TMDB credits failed: %s", scene["id"], error)
-                    cast_names = []
-                if cast_names:
-                    update["performer_ids"] = self.resolve_tmdb_scene_performers(
-                        scene, cast_names, performers
-                    )
-                performers_resolved = True
-            elif selected.get("performers") and not performers_resolved:
                 performer_ids = self.resolve_scene_performers(
                     scene,
-                    selected.get("performers") or [],
+                    scraped_performers,
                     source,
                     performers,
                 )
@@ -1064,20 +1742,20 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 selected.get("urls")
                 or ([selected.get("url")] if selected.get("url") else []),
             )
-            if (
-                not missing_title
-                and not missing_cover
-                and performers_resolved
-                and (not discover_group_urls or group_urls)
-            ):
+            if metadata_complete():
                 break
-        needs_url_scrape = not performers_resolved or any(
-            is_blank(scene.get(field)) and is_blank(update.get(field))
-            for field in ("director", "date", "production_date")
+        scene_urls = merge_unique(scene.get("urls"), urls)
+        gae_scene_urls = group_urls_for_provider(scene_urls, "GayAdultEmpire")
+        needs_url_scrape = (
+            bool(gae_scene_urls)
+            or not performers_resolved
+            or any(
+                is_blank(scene.get(field)) and is_blank(update.get(field))
+                for field in ("director", "date", "production_date")
+            )
         )
         if needs_url_scrape:
-            scene_urls = merge_unique(scene.get("urls"), urls)
-            for url in group_urls_for_provider(scene_urls, "GayAdultEmpire"):
+            for url in gae_scene_urls:
                 try:
                     candidates = self.scrape_scene_url_candidates(url)
                 except AutomationError as error:
@@ -1087,7 +1765,9 @@ class MetadataAutomation(PerformerMetadataAutomation):
                         error,
                     )
                     continue
-                selected, status = select_exact_match(candidates, query_name, "title")
+                selected, status = select_scene_title_match(
+                    candidates, query_name, "title", studio_name
+                )
                 LOG.info(
                     "Scene id=%s provider=GayAdultEmpire URL candidates=%d result=%s",
                     scene["id"],
@@ -1097,18 +1777,61 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 if not selected:
                     continue
                 url_fields_updated = False
+                if selected.get("image"):
+                    try:
+                        update["cover_image"] = (
+                            image_data_url(selected["image"])
+                            if self.apply
+                            else "<scraper supplied image>"
+                        )
+                    except AutomationError as error:
+                        LOG.error(
+                            "Scene id=%s GayAdultEmpire URL cover image skipped: %s",
+                            scene["id"],
+                            error,
+                        )
+                    else:
+                        missing_cover = False
+                        url_fields_updated = True
+                        LOG.info(
+                            "Scene id=%s using cover image from GayAdultEmpire URL",
+                            scene["id"],
+                        )
+                tag_ids_before = update.get("tag_ids")
+                scraped_scene_tags.update(
+                    self.resolve_scraped_tags(
+                        selected.get("tags") or [],
+                        f"Scene id={scene['id']}",
+                    )
+                )
+                self.merge_scraped_tag_ids(scene, scraped_scene_tags, update)
+                if update.get("tag_ids") != tag_ids_before:
+                    url_fields_updated = True
                 for field in ("director", "date", "production_date"):
                     current = scene.get(field) if field not in update else update.get(field)
                     if is_blank(current) and not is_blank(selected.get(field)):
                         update[field] = selected[field]
                         url_fields_updated = True
                 scraped_performers = selected.get("performers") or []
+                performer_names = [
+                    str(performer.get("name") or "").strip()
+                    for performer in scraped_performers
+                    if isinstance(performer, dict) and performer.get("name")
+                ]
                 LOG.info(
-                    "Scene id=%s provider=GayAdultEmpire URL performers=%d",
+                    "Scene id=%s provider=GayAdultEmpire URL performers=%d "
+                    "names=%r",
                     scene["id"],
                     len(scraped_performers),
+                    performer_names,
                 )
-                if scraped_performers and not performers_resolved:
+                if scraped_performers:
+                    gae_url_cast_available = True
+                    existing_performer_ids = [
+                        str(performer["id"])
+                        for performer in scene.get("performers") or []
+                        if performer.get("id")
+                    ]
                     performer_ids = self.resolve_scene_performers(
                         scene,
                         scraped_performers,
@@ -1116,8 +1839,9 @@ class MetadataAutomation(PerformerMetadataAutomation):
                         performers,
                     )
                     if performer_ids:
-                        update["performer_ids"] = performer_ids
                         performers_resolved = True
+                    if performer_ids != existing_performer_ids:
+                        update["performer_ids"] = performer_ids
                         url_fields_updated = True
                 if url_fields_updated:
                     found_provider = True
@@ -1128,8 +1852,37 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 )
                 if performers_resolved and not scene_fields_missing:
                     break
+        if tmdb_cast_candidate and not gae_url_cast_available:
+            try:
+                cast_names = self.tmdb_scene_performers(tmdb_cast_candidate)
+            except AutomationError as error:
+                LOG.error("Scene id=%s TMDB credits failed: %s", scene["id"], error)
+                cast_names = []
+            if cast_names:
+                LOG.info(
+                    "Scene id=%s provider=TMDB credits performers=%d names=%r",
+                    scene["id"],
+                    len(cast_names),
+                    [str(performer.get("name") or "").strip() for performer in cast_names],
+                )
+                update["performer_ids"] = self.resolve_tmdb_scene_performers(
+                    scene, cast_names, performers
+                )
+                performers_resolved = True
+            elif not performers_resolved:
+                performers_resolved = True
         if not found_provider:
-            LOG.warning("Scene id=%s no exact match from configured Scene providers", scene["id"])
+            filenames = [
+                PurePosixPath(str((file or {}).get("path") or "")).name
+                for file in scene.get("files") or []
+                if (file or {}).get("path")
+            ]
+            filename = ", ".join(filenames) or "<unknown>"
+            LOG.warning(
+                "Scene id=%s filename=%s no exact match from configured Scene providers",
+                scene["id"],
+                filename,
+            )
             return merge_unique(scene.get("urls"), group_urls), None
         merged_urls = merge_unique(scene.get("urls"), urls)
         if merged_urls != (scene.get("urls") or []):
@@ -1164,12 +1917,16 @@ class MetadataAutomation(PerformerMetadataAutomation):
         scene_cover_image: str | None = None,
     ) -> None:
         missing_name = is_blank(group.get("name"))
-        missing_image = not group.get("front_image_path")
+        missing_duration = is_blank(group.get("duration"))
+        missing_front_image = not group.get("front_image_path")
+        missing_back_image = not group.get("back_image_path")
         known_urls = merge_unique(group.get("urls"), discovered_urls)
         urls_changed = known_urls != (group.get("urls") or [])
         if (
             not missing_name
-            and not missing_image
+            and not missing_duration
+            and not missing_front_image
+            and not missing_back_image
             and not urls_changed
             and not scene_cover_image
             and not known_urls
@@ -1180,11 +1937,18 @@ class MetadataAutomation(PerformerMetadataAutomation):
             update["urls"] = known_urls
         if scene_cover_image:
             update["front_image"] = scene_cover_image
-            missing_image = False
+            missing_front_image = False
         urls: list[str] = []
         found_provider = False
         last_provider = ""
         scraped_group_tags: dict[str, dict[str, str]] = {}
+        tpdb_urls = group_urls_for_provider(known_urls, "TPDB")
+        if tpdb_urls and not getattr(self, "tpdb_group_scraper", ""):
+            LOG.warning(
+                "Group id=%s has a TPDB /movies/ URL but no TPDB Group scraper is "
+                "configured in Stash; add that integration and retry",
+                group["id"],
+            )
         for provider in self.group_providers():
             provider_urls = group_urls_for_provider(known_urls, provider)
             if not provider_urls:
@@ -1201,7 +1965,7 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 except AutomationError as error:
                     LOG.error("Group id=%s provider=%s failed: %s", group["id"], provider, error)
                     continue
-                selected, status = select_exact_match(candidates, query_name, "name")
+                selected, status = select_title_match(candidates, query_name, "name")
                 LOG.info(
                     "Group id=%s provider=%s candidates=%d result=%s",
                     group["id"],
@@ -1220,19 +1984,44 @@ class MetadataAutomation(PerformerMetadataAutomation):
                     )
                 )
                 self.merge_scraped_tag_ids(group, scraped_group_tags, update)
-                for field in ("name", "aliases", "date", "director", "synopsis"):
+                for field in (
+                    "name",
+                    "aliases",
+                    "date",
+                    "director",
+                    "synopsis",
+                ):
                     current = group.get(field) if field not in update else update.get(field)
                     if is_blank(current) and not is_blank(selected.get(field)):
                         update[field] = selected[field]
                 if missing_name and not is_blank(selected.get("name")):
                     missing_name = False
-                if missing_image and selected.get("front_image"):
+                if missing_duration and not is_blank(selected.get("duration")):
+                    duration = parse_duration_seconds(selected.get("duration"))
+                    if duration is None:
+                        LOG.warning(
+                            "Group id=%s provider=%s returned unparseable duration=%r",
+                            group["id"],
+                            provider,
+                            selected.get("duration"),
+                        )
+                    else:
+                        update["duration"] = duration
+                        missing_duration = False
+                if missing_front_image and selected.get("front_image"):
                     update["front_image"] = (
                         image_data_url(selected["front_image"])
                         if self.apply
                         else "<scraper supplied image>"
                     )
-                    missing_image = False
+                    missing_front_image = False
+                if missing_back_image and selected.get("back_image"):
+                    update["back_image"] = (
+                        image_data_url(selected["back_image"])
+                        if self.apply
+                        else "<scraper supplied image>"
+                    )
+                    missing_back_image = False
                 urls = merge_unique(
                     urls,
                     [
@@ -1243,9 +2032,19 @@ class MetadataAutomation(PerformerMetadataAutomation):
                         url,
                     ],
                 )
-                if not missing_name and not missing_image:
+                if (
+                    not missing_name
+                    and not missing_duration
+                    and not missing_front_image
+                    and not missing_back_image
+                ):
                     break
-            if not missing_name and not missing_image:
+            if (
+                not missing_name
+                and not missing_duration
+                and not missing_front_image
+                and not missing_back_image
+            ):
                 break
         if not found_provider:
             if urls_changed or scene_cover_image:
@@ -1270,12 +2069,22 @@ class MetadataAutomation(PerformerMetadataAutomation):
             LOG.info("Group id=%s exact matches returned no missing fields", group["id"])
             return
         self.update_group(update, f"scrape via {last_provider}")
-        for key in ("name", "aliases", "date", "director", "synopsis", "urls"):
+        for key in (
+            "name",
+            "aliases",
+            "duration",
+            "date",
+            "director",
+            "synopsis",
+            "urls",
+        ):
             if key in update:
                 group[key] = update[key]
         self.attach_scraped_tags(group, scraped_group_tags)
         if "front_image" in update:
             group["front_image_path"] = "pending"
+        if "back_image" in update:
+            group["back_image_path"] = "pending"
 
     def process_scene(
         self,
@@ -1308,7 +2117,9 @@ class MetadataAutomation(PerformerMetadataAutomation):
             group
             and (
                 is_blank(group.get("name"))
+                or is_blank(group.get("duration"))
                 or not group.get("front_image_path")
+                or not group.get("back_image_path")
             )
         )
         discovered_urls, scene_cover_image = self.scrape_scene(
@@ -1609,7 +2420,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     load_dotenv()
-    configure_logging()
+    configure_logging(ROOT / "logs")
     base_url = os.environ.get("STASH_URL", "").strip()
     api_key = os.environ.get("STASH_API_KEY", "").strip()
     if not base_url or not api_key:

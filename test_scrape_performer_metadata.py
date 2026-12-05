@@ -147,6 +147,60 @@ class PerformerMetadataCliTests(unittest.TestCase):
         )
         self.assertEqual(updates[0][0]["details"], "GEVI details")
 
+    def test_gevi_name_scrape_error_falls_back_to_saved_profile_url(self):
+        automation = PerformerMetadataAutomation.__new__(PerformerMetadataAutomation)
+        providers = [
+            ("StashDB", {"stash_box_endpoint": "https://stashdb.org/graphql"}),
+            ("TPDB", {"stash_box_endpoint": "https://theporndb.net/graphql"}),
+            ("GEVI", {"scraper_id": "gevi-performer"}),
+        ]
+        automation.apply = False
+        automation._scrape_had_errors = False
+        automation.performer_providers = lambda: providers
+        automation.process_waybig_profile = lambda _performer: None
+        profile_calls = []
+        updates = []
+
+        def scrape(name, source, _kind):
+            if source.get("scraper_id") == "gevi-performer":
+                raise AutomationError(
+                    "Stash GraphQL error: scraper script error: exit status 69"
+                )
+            return []
+
+        automation.scrape_candidates = scrape
+
+        def provider_profile(provider, candidate):
+            profile_calls.append((provider, candidate))
+            return {"name": "Anthony Cox", "details": "GEVI profile details"}
+
+        automation.performer_provider_profile = provider_profile
+        automation.performer_update_from_scrape = lambda _performer, scraped, source_endpoint: (
+            updates.append((scraped, source_endpoint)) or True
+        )
+
+        automation.process_performer(
+            {
+                "id": "3807",
+                "name": "Anthony Cox",
+                "stash_ids": [],
+                "urls": ["https://gayeroticvideoindex.com/performer/123"],
+                "details": "",
+            }
+        )
+
+        self.assertEqual(
+            profile_calls,
+            [
+                (
+                    "GEVI",
+                    {"urls": ["https://gayeroticvideoindex.com/performer/123"]},
+                )
+            ],
+        )
+        self.assertEqual(updates[0][0]["details"], "GEVI profile details")
+        self.assertTrue(automation._scrape_had_errors)
+
     def test_satisfied_performer_still_checks_waybig_first_and_skips_other_providers(self):
         automation = PerformerMetadataAutomation.__new__(PerformerMetadataAutomation)
         providers = [
