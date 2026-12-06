@@ -36,17 +36,19 @@ TODO
 | ----------------------- | --------- | ---------------------------------------------------------------------------- |
 | `/data/features`        | `feature` | Reuse or create an unambiguous corresponding Group, link it, and scrape it   |
 
-For filenames matching `({studio}) - {title} ({yyyy})`, the script extracts
-those fields and uses `{title}` as the lookup query, even if the Scene has a
-different title. It assigns the parsed Studio to a Scene and its feature Group
-when those records do not already have a Studio, preferring a unique literal
-name match before a configured Studio-equivalence match, or creating the Studio
-if needed. For other filenames it falls back to
+For filenames matching `({studio}) - {title}` with an optional trailing
+`({yyyy})`, the script extracts those fields and uses `{title}` as the lookup
+query, even if the Scene has a different title. It assigns the parsed Studio to
+a Scene and its feature Group when those records do not already have a Studio,
+preferring a unique literal name match before a configured Studio-equivalence
+match, or creating the Studio if needed. For other filenames it falls back to
 the Stash title, then the filename stem. Before searching or matching Scene and
-Group titles, one trailing `1` is removed; `Title Part 1` and `Title 1` are
-equivalent, and `Buckleroos 1` is treated as `Buckleroos`. Leading `The` and
-trailing `, The` are also equivalent. Matches must remain unique after
-normalization; ambiguous and unmatched results are logged and not applied. It
+Group titles, a terminal `Part N` is normalized to `N`; `Title Part 2` and
+`Title 2` are equivalent. A trailing `1` is also removed, so `Title Part 1`,
+`Title 1`, and `Title` are equivalent, and `Buckleroos 1` is treated as
+`Buckleroos`. Leading `The` and trailing `, The` are also equivalent. Matches
+must remain unique after normalization; ambiguous and unmatched results are
+logged and not applied. It
 fills blank metadata only and merges scraper URLs with
 existing URLs without duplicates. Tags returned by configured Scene and Group
 scrapers are matched to existing Stash tags by name or alias, or created when

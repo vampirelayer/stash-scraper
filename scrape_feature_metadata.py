@@ -210,7 +210,7 @@ def select_exact_match(
 
 def title_search_query(value: Any) -> str:
     title = str(value or "").strip()
-    title = re.sub(r"\s+part\s+1$", " 1", title, flags=re.IGNORECASE)
+    title = re.sub(r"\s+part\s+(\d+)$", r" \1", title, flags=re.IGNORECASE)
     return title[:-1].rstrip() if title.endswith("1") else title
 
 
@@ -435,7 +435,8 @@ def scene_category(scene: dict[str, Any]) -> str | None:
 def parse_scene_filename(path: str) -> dict[str, str] | None:
     stem = PurePosixPath(path).stem
     match = re.fullmatch(
-        r"\((?P<studio>[^()]+)\)\s*-\s*(?P<title>.+?)\s*\((?P<year>\d{4})\)",
+        r"\((?P<studio>[^()]+)\)\s*-\s*(?P<title>.+?)"
+        r"(?:\s+\((?P<year>\d{4})\))?",
         stem,
     )
     if not match:
@@ -443,6 +444,7 @@ def parse_scene_filename(path: str) -> dict[str, str] | None:
     return {
         key: value.strip()
         for key, value in match.groupdict().items()
+        if value is not None
     }
 
 

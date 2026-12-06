@@ -148,6 +148,26 @@ class MetadataAutomationTests(unittest.TestCase):
         )
         self.assertEqual(title_search_query("Movie 11"), "Movie 1")
 
+    def test_scene_title_match_accepts_numbered_part_variants(self):
+        candidate = {"title": "Auto Erotic Part 2"}
+
+        self.assertEqual(
+            title_search_query("Auto Erotic Part 2"),
+            "Auto Erotic 2",
+        )
+        self.assertEqual(
+            select_title_match([candidate], "Auto Erotic 2", "title"),
+            (candidate, "normalized_title"),
+        )
+        self.assertEqual(
+            select_title_match(
+                [{"title": "Auto Erotic Part 3"}],
+                "Auto Erotic 2",
+                "title",
+            ),
+            (None, "no_exact_match"),
+        )
+
     def test_configured_title_equivalences_match_unique_candidates(self):
         candidate = {"title": "Vivid Man Video"}
 
@@ -2233,6 +2253,19 @@ class MetadataAutomationTests(unittest.TestCase):
             ),
             "Kiss Lick Suck Fuck",
         )
+
+    def test_scene_filename_parser_extracts_studio_and_title_without_year(self):
+        path = "/data/features/(Metro Home Video) - Frat Boy Frenzy.mp4"
+        scene = {
+            "title": "Stash title should not override parsed filename",
+            "files": [{"path": path}],
+        }
+
+        self.assertEqual(
+            parse_scene_filename(path),
+            {"studio": "Metro Home Video", "title": "Frat Boy Frenzy"},
+        )
+        self.assertEqual(scene_query_name(scene), "Frat Boy Frenzy")
 
     def test_scene_filename_parser_ignores_nonmatching_names(self):
         self.assertIsNone(parse_scene_filename("/data/features/Some Feature.mp4"))
