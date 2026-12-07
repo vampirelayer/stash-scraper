@@ -168,6 +168,30 @@ class MetadataAutomationTests(unittest.TestCase):
             (None, "no_exact_match"),
         )
 
+    def test_scene_title_match_normalizes_roman_numerals(self):
+        candidate = {"title": "Spokes II"}
+
+        self.assertEqual(
+            title_match_key("Spokes II"),
+            title_match_key("Spokes 2"),
+        )
+        self.assertEqual(
+            select_title_match([candidate], "Spokes 2", "title"),
+            (candidate, "normalized_title"),
+        )
+        self.assertEqual(
+            title_match_key("Chapter XIV"),
+            title_match_key("Chapter 14"),
+        )
+        self.assertEqual(
+            title_match_key("Movie I"),
+            title_match_key("Movie 1"),
+        )
+        self.assertNotEqual(
+            title_match_key("Feature IIII"),
+            title_match_key("Feature 4"),
+        )
+
     def test_configured_title_equivalences_match_unique_candidates(self):
         candidate = {"title": "Vivid Man Video"}
 
@@ -746,6 +770,61 @@ class MetadataAutomationTests(unittest.TestCase):
                 )
             ],
         )
+
+    def test_scene_search_uses_main_title_and_subtitle_but_matches_main_only(self):
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        main_candidate = {
+            "title": "Splash Shots",
+            "url": "https://gae.test/splash-shots",
+        }
+        subtitle_candidate = {
+            "title": "Memories of Summer",
+            "url": "https://gae.test/memories-of-summer",
+        }
+        searches = []
+        query_results = {
+            "Splash Shots": [main_candidate],
+            "Memories of Summer": [subtitle_candidate, main_candidate],
+        }
+        automation.scrape_candidates = lambda query, *_args, **_kwargs: (
+            searches.append(query) or query_results[query]
+        )
+        automation.gayadultempire_dvd_scene_candidates = lambda _query: []
+
+        matches = list(
+            automation.matching_results(
+                "scene",
+                "Splash Shots 1 - Memories of Summer",
+                [("GayAdultEmpire", {"scraper_id": "gae-scene"})],
+                "title",
+            )
+        )
+
+        self.assertEqual(searches, ["Splash Shots", "Memories of Summer"])
+        self.assertEqual(
+            matches,
+            [
+                (
+                    main_candidate,
+                    "GayAdultEmpire",
+                    {"scraper_id": "gae-scene"},
+                )
+            ],
+        )
+
+        searches.clear()
+        query_results["Splash Shots"] = []
+        query_results["Memories of Summer"] = [subtitle_candidate]
+        matches = list(
+            automation.matching_results(
+                "scene",
+                "Splash Shots 1 - Memories of Summer",
+                [("GayAdultEmpire", {"scraper_id": "gae-scene"})],
+                "title",
+            )
+        )
+        self.assertEqual(searches, ["Splash Shots", "Memories of Summer"])
+        self.assertEqual(matches, [])
 
     def test_gae_logs_candidate_titles_when_no_exact_title_match_exists(self):
         automation = MetadataAutomation.__new__(MetadataAutomation)
@@ -1676,7 +1755,7 @@ class MetadataAutomationTests(unittest.TestCase):
         automation.process_scene(
             {
                 "id": "scene-1",
-                "title": "Feature",
+                "title": "",
                 "files": [{"path": "/data/features/Feature.mp4"}],
                 "groups": [],
             },
@@ -1722,6 +1801,80 @@ class MetadataAutomationTests(unittest.TestCase):
             automation.scrape_scene(scene, "Feature", []),
             ([url], None),
         )
+
+    def test_composite_scene_title_matches_main_title_on_scene_and_group_urls(self):
+        scene_url = "https://www.gaydvdempire.com/669700/splash-shots-gay-porn-movies.html"
+        group_url = "https://www.gayadultempire.com/feature/669700"
+        scene_candidate = {
+            "title": "Splash Shots",
+            "urls": [scene_url],
+            "groups": [{"name": "Splash Shots", "urls": [group_url]}],
+            "performers": [],
+        }
+        scene_detail = {
+            "title": "Splash Shots",
+            "studio": {"name": "Falcon Studios"},
+            "director": "A Director",
+            "date": "1988-01-01",
+            "production_date": "1988-01-01",
+            "performers": [],
+        }
+        scene_updates = []
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.apply = False
+        automation.scene_providers = lambda: []
+        automation.matching_results = lambda *_args, **_kwargs: iter(
+            [(scene_candidate, "GayAdultEmpire", {})]
+        )
+        automation.scrape_scene_url_candidates = lambda _url: [scene_detail]
+        automation.resolve_scraped_tags = lambda *_args: {}
+        automation.update_scene = lambda data, action: scene_updates.append(data)
+        scene = {
+            "id": "scene-splash",
+            "title": "",
+            "studio": {"name": "Falcon Studios"},
+            "urls": [],
+            "performers": [],
+            "director": "",
+            "date": "",
+            "production_date": "",
+            "tags": [],
+        }
+
+        with self.assertLogs("stash_metadata_automation", level="INFO") as logs:
+            discovered_urls, _cover = automation.scrape_scene(
+                scene,
+                "Splash Shots 1 - Memories of Summer",
+                [],
+            )
+
+        self.assertIn(
+            "URL candidates=1 result=studio_match",
+            "\n".join(logs.output),
+        )
+        self.assertEqual(discovered_urls, [scene_url, group_url])
+        self.assertEqual(scene_updates[0]["director"], "A Director")
+
+        group_automation = MetadataAutomation.__new__(MetadataAutomation)
+        group_automation.apply = False
+        group_automation.group_providers = lambda: ["GayAdultEmpire"]
+        group_automation.scrape_group_url_candidates = lambda _url: [
+            {"name": "Splash Shots"}
+        ]
+        group = {
+            "id": "group-splash",
+            "name": "Splash Shots 1 - Memories of Summer",
+            "duration": 5400,
+            "front_image_path": "front.jpg",
+            "back_image_path": "back.jpg",
+            "urls": [group_url],
+            "tags": [],
+        }
+
+        with self.assertLogs("stash_metadata_automation", level="INFO") as logs:
+            group_automation.scrape_group(group, group["name"])
+
+        self.assertIn("candidates=1 result=normalized_title", "\n".join(logs.output))
 
     def test_scene_scrapers_include_and_map_date_production_date_and_director(self):
         self.assertIn("date production_date", SCENE_SCRAPE_QUERY)
@@ -2319,7 +2472,7 @@ class MetadataAutomationTests(unittest.TestCase):
     def test_single_file_run_processes_performers_linked_by_scene_scraping(self):
         scene = {
             "id": "scene-1",
-            "title": "Feature Name",
+            "title": "",
             "files": [{"path": "/data/features/Feature Name.mkv"}],
             "performers": [],
         }
@@ -2482,19 +2635,34 @@ class MetadataAutomationTests(unittest.TestCase):
 
         self.assertEqual(processed, [performers[0]])
 
-    def test_organized_scenes_are_skipped_in_single_file_and_library_runs(self):
-        file_path = "/data/features/Organized Feature.mp4"
-        scene = {
-            "id": "scene-organized",
-            "title": "Organized Feature",
-            "organized": True,
-            "files": [{"path": file_path}],
-            "performers": [],
-        }
+    def test_titled_and_organized_scenes_are_skipped_in_default_runs(self):
+        scenes = [
+            {
+                "id": "scene-titled",
+                "title": "Already Scraped",
+                "organized": False,
+                "files": [{"path": "/data/features/Already Scraped.mp4"}],
+                "performers": [],
+            },
+            {
+                "id": "scene-organized",
+                "title": "",
+                "organized": True,
+                "files": [{"path": "/data/features/Organized Feature.mp4"}],
+                "performers": [],
+            },
+            {
+                "id": "scene-eligible",
+                "title": "",
+                "organized": False,
+                "files": [{"path": "/data/features/Eligible Feature.mp4"}],
+                "performers": [],
+            },
+        ]
 
         class FakeClient:
             def scenes(self):
-                return [scene]
+                return scenes
 
             def groups(self):
                 return []
@@ -2516,13 +2684,71 @@ class MetadataAutomationTests(unittest.TestCase):
         )
 
         with self.assertLogs("stash_metadata_automation", level="INFO") as logs:
-            automation.run(filename="Organized Feature")
+            automation.run(filename="Already Scraped")
             automation.run()
 
-        self.assertEqual(processed_scenes, [])
         self.assertEqual(
-            sum("Skipping 1 organized Scene(s)" in line for line in logs.output),
+            [scene["id"] for scene in processed_scenes],
+            ["scene-eligible"],
+        )
+        self.assertEqual(
+            sum("Skipping 1 Scene(s) with an existing title" in line for line in logs.output),
             2,
+        )
+        self.assertTrue(
+            any("Skipping 1 organized Scene(s)" in line for line in logs.output)
+        )
+
+    def test_missing_title_only_processes_only_blank_title_scenes(self):
+        scenes = [
+            {
+                "id": "missing-title",
+                "title": "",
+                "organized": False,
+                "files": [{"path": "/data/features/Missing Title.mp4"}],
+                "performers": [],
+            },
+            {
+                "id": "has-title",
+                "title": "Already Scraped",
+                "organized": False,
+                "files": [{"path": "/data/features/Already Scraped.mp4"}],
+                "performers": [],
+            },
+            {
+                "id": "organized-missing-title",
+                "title": None,
+                "organized": True,
+                "files": [{"path": "/data/features/Organized Missing.mp4"}],
+                "performers": [],
+            },
+        ]
+
+        class FakeClient:
+            def scenes(self):
+                return scenes
+
+            def groups(self):
+                return []
+
+            def studios(self):
+                return []
+
+            def performers(self):
+                return []
+
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.client = FakeClient()
+        automation.apply = False
+        automation.load_tags = lambda: None
+        processed_scenes = []
+        automation.process_scene = lambda item, *_args, **_kwargs: processed_scenes.append(item)
+
+        automation.run(missing_title_only=True)
+
+        self.assertEqual(
+            [scene["id"] for scene in processed_scenes],
+            ["missing-title", "organized-missing-title"],
         )
 
     def test_direct_scene_processing_skips_organized_records(self):
@@ -2536,6 +2762,18 @@ class MetadataAutomationTests(unittest.TestCase):
             )
 
         self.assertIn("Skipping organized Scene id=scene-organized", logs.output[0])
+
+    def test_direct_scene_processing_skips_titled_records(self):
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+
+        with self.assertLogs("stash_metadata_automation", level="INFO") as logs:
+            automation.process_scene(
+                {"id": "scene-titled", "title": "Already Scraped"},
+                [],
+                [],
+            )
+
+        self.assertIn("Skipping Scene id=scene-titled with an existing title", logs.output[0])
 
     def test_scraped_scene_group_urls_require_a_unique_normalized_title_match(self):
         scene_result = {
@@ -2813,6 +3051,7 @@ class MetadataAutomationTests(unittest.TestCase):
             "(Catalina Video) - 2 Poles In 1 Hole (2000)",
         )
         self.assertTrue(parse_args(["--force-performers"]).force_performers)
+        self.assertTrue(parse_args(["--missing-title-only"]).missing_title_only)
 
     def test_height_parser_converts_feet_and_centimeters(self):
         self.assertEqual(parse_height_cm("5 ft 10 in"), 178)

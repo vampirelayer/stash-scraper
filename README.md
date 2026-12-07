@@ -80,6 +80,13 @@ matching, but not Performer names. If a rule causes multiple candidates to
 match, the script reports ambiguity and does not choose one. The file is read
 on each run; a missing file means no additional equivalences.
 
+Title matching also normalizes valid standalone Roman numeral tokens to their
+Arabic numeral equivalents, so `Spokes II` matches `Spokes 2`.
+
+Titles containing a spaced hyphen are searched as a main title and subtitle.
+Both parts are searched, but a candidate must match the main title; a subtitle
+match alone is not enough to select it.
+
 For a GayAdultEmpire title match with a known GayAdultEmpire URL, the script
 also uses Stash's `scrapeSceneURL` operation to retrieve the page's full cast,
 even if the name-based match already returned Performers or the Scene has
@@ -254,6 +261,16 @@ Dry-run the full library:
 python3 scrape_feature_metadata.py
 ```
 
+By default, the script skips feature Scenes with an existing title and those
+marked Organized. To retry only Scenes whose title is blank, including
+Organized Scenes, use:
+
+```sh
+python3 scrape_feature_metadata.py --missing-title-only
+```
+
+Add `--apply` to save those updates.
+
 For a scheduled daily run, scan `/data/features` first and then apply metadata:
 
 ```sh
@@ -314,8 +331,9 @@ the script will use its ID to resolve otherwise-ambiguous name results.
   both files are excluded from version control. The logs can contain Performer
   names, Scene filenames, record IDs, tag names, and error details, so review
   them before sharing. API keys are not intentionally logged.
-- Scenes with `organized=true` are skipped in both full-library and
-  single-feature runs.
+- Scenes with an existing title are skipped in all runs. Scenes with
+  `organized=true` are also skipped by default; `--missing-title-only` selects
+  blank-title Scenes regardless of Organized status.
 - The script never sets or clears the Organized flag.
 - Existing metadata is not overwritten. URLs and aliases are merged.
 - Automatic updates require a unique exact-name match. Errors, no matches, and
