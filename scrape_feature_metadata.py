@@ -259,7 +259,8 @@ def _normalize_roman_numerals(value: Any) -> str:
 
 
 def _title_match_base_key(value: Any) -> str:
-    title = title_search_query(_normalize_roman_numerals(value))
+    title = str(value or "").replace("&", " and ")
+    title = title_search_query(_normalize_roman_numerals(title))
     leading_article = re.fullmatch(r"the\s+(.+)", title, re.IGNORECASE)
     trailing_article = re.fullmatch(r"(.+?),\s*the", title, re.IGNORECASE)
     if leading_article:
@@ -355,38 +356,75 @@ def select_title_match(
     return None, "no_exact_match" if candidates else "no_results"
 
 
+def select_title_match_targets(
+    candidates: list[dict[str, Any]],
+    targets: list[str],
+    field: str,
+) -> tuple[dict[str, Any] | None, str]:
+    for target in targets:
+        selected, status = select_title_match(candidates, target, field)
+        if selected or status == "ambiguous":
+            return selected, status
+    return None, "no_exact_match" if candidates else "no_results"
+
+
 def select_scene_title_match(
     candidates: list[dict[str, Any]],
     target: str,
     field: str,
     studio_name: str,
 ) -> tuple[dict[str, Any] | None, str]:
-    selected, status = select_title_match(candidates, target, field)
-    if not studio_name or status in ("no_exact_match", "no_results", "missing_query"):
-        return selected, status
-
     title_matches = [
         item
         for item in candidates
         if isinstance(item, dict)
-        and title_match_key(item.get(field)) == title_match_key(target)
+        and gae_candidate_title_matches(item, target, field, studio_name)
     ]
-    studio_matches = [
-        item
-        for item in title_matches
-        if title_match_key((item.get("studio") or {}).get("name"))
-        == title_match_key(studio_name)
-    ]
+    if not title_matches:
+        return None, "no_exact_match" if candidates else "no_results"
+    studio_matches = (
+        [
+            item
+            for item in title_matches
+            if title_match_key((item.get("studio") or {}).get("name"))
+            == title_match_key(studio_name)
+        ]
+        if studio_name
+        else []
+    )
     if len(studio_matches) == 1:
         return studio_matches[0], "studio_match"
     if len(studio_matches) > 1:
         return None, "ambiguous"
     if len(title_matches) == 1:
-        candidate_studio = (title_matches[0].get("studio") or {}).get("name")
-        if candidate_studio:
+        candidate_studio = (
+            (title_matches[0].get("studio") or {}).get("name")
+            or title_matches[0].get("_gae_listing_studio")
+        )
+        if studio_name and candidate_studio:
             return None, "studio_mismatch"
-        return selected, status
-    return None, status
+        return title_matches[0], (
+            "exact"
+            if normalize_name(title_matches[0].get(field))
+            == normalize_name(target)
+            else "normalized_title"
+        )
+    return None, "ambiguous"
+
+
+def select_scene_title_match_targets(
+    candidates: list[dict[str, Any]],
+    targets: list[str],
+    field: str,
+    studio_name: str,
+) -> tuple[dict[str, Any] | None, str]:
+    for target in targets:
+        selected, status = select_scene_title_match(
+            candidates, target, field, studio_name
+        )
+        if selected or status in ("ambiguous", "studio_mismatch"):
+            return selected, status
+    return None, "no_exact_match" if candidates else "no_results"
 
 
 def merge_unique(values: list[str] | None, additions: list[str] | None) -> list[str]:
@@ -608,16 +646,40 @@ def gae_candidate_title_matches(
     candidate_title = str(candidate.get(field) or "").strip()
     if title_match_key(candidate_title) == title_match_key(target):
         return True
+
+    def components(value: str) -> tuple[str, str]:
+        parts = re.split(r"\s*:\s*|\s+-\s+", value, maxsplit=1)
+        return parts[0].strip(), parts[1].strip() if len(parts) > 1 else ""
+
+    def same_components(left: str, right: str) -> bool:
+        left_main, left_subtitle = components(left)
+        right_main, right_subtitle = components(right)
+        return bool(
+            left_subtitle
+            and right_subtitle
+            and title_match_key(left_main) == title_match_key(right_main)
+            and title_match_key(left_subtitle) == title_match_key(right_subtitle)
+        )
+
     studio_suffix = re.fullmatch(r"(.+?)\s+\(([^()]*)\)", candidate_title)
-    if (
-        studio_name
-        and studio_suffix
-        and title_match_key(studio_suffix.group(1)) == title_match_key(target)
-        and title_match_key(studio_suffix.group(2)) == title_match_key(studio_name)
-    ):
-        candidate[field] = studio_suffix.group(1).strip()
+    title_without_studio = candidate_title
+    if studio_suffix:
+        if (
+            not studio_name
+            or title_match_key(studio_suffix.group(2))
+            != title_match_key(studio_name)
+        ):
+            return False
+        title_without_studio = studio_suffix.group(1).strip()
         if not (candidate.get("studio") or {}).get("name"):
             candidate["_gae_listing_studio"] = studio_suffix.group(2).strip()
+
+    if (
+        title_match_key(title_without_studio) == title_match_key(target)
+        or same_components(title_without_studio, target)
+    ):
+        if studio_suffix:
+            candidate[field] = title_without_studio
         return True
     return False
 
@@ -629,7 +691,7 @@ def gae_candidate_identity_keys(candidate: dict[str, Any]) -> list[str]:
         r"/movie/(\d+)(?:/|$)", urllib.parse.urlsplit(image_url).path
     )
     if product_id:
-        keys.append(f"image:{product_id.group(1)}")
+        keys.append(f"product:{product_id.group(1)}")
 
     urls = merge_unique(
         candidate.get("urls"),
@@ -637,6 +699,10 @@ def gae_candidate_identity_keys(candidate: dict[str, Any]) -> list[str]:
     )
     for url in urls:
         path = urllib.parse.urlsplit(url).path
+        product_id = re.match(r"/(\d+)(?:/|$)", path)
+        if product_id:
+            keys.append(f"product:{product_id.group(1)}")
+            continue
         slug = path.rsplit("/", 1)[-1].casefold()
         slug = re.sub(r"(?:-gay)?-porn-(?:movies|videos)\.html$", "", slug)
         if slug:
@@ -963,7 +1029,6 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 identity_indexes[key] = existing_index
         for candidate in candidates:
             candidate.pop("_gae_catalog", None)
-            candidate.pop("_gae_catalogs", None)
         return candidates
 
     def tmdb_scene_candidates(
@@ -1171,21 +1236,28 @@ class MetadataAutomation(PerformerMetadataAutomation):
         field: str,
         studio_name: str,
         scene_id: str,
+        additional_targets: list[str] | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
-        title_key = title_match_key(target)
+        title_targets = [target, *(additional_targets or [])]
         studio_key = title_match_key(studio_name)
-        matching_titles = [
-            candidate
-            for candidate in candidates
-            if isinstance(candidate, dict)
-            and gae_candidate_title_matches(
-                candidate, target, field, studio_name
-            )
-        ]
+        matched_target = ""
+        matching_titles: list[dict[str, Any]] = []
+        for title_target in title_targets:
+            matching_titles = [
+                candidate
+                for candidate in candidates
+                if isinstance(candidate, dict)
+                and gae_candidate_title_matches(
+                    candidate, title_target, field, studio_name
+                )
+            ]
+            if matching_titles:
+                matched_target = title_target
+                break
         if not matching_titles:
-            return select_title_match(candidates, target, field)
+            return select_title_match_targets(candidates, title_targets, field)
         if not studio_name:
-            return select_title_match(candidates, target, field)
+            return select_title_match(matching_titles, matched_target, field)
 
         def metadata_status(candidate: dict[str, Any]) -> str:
             candidate_studio = str(
@@ -1236,7 +1308,9 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 matching_details = [
                     detail
                     for detail in details
-                    if title_match_key(detail.get(field)) == title_key
+                    if gae_candidate_title_matches(
+                        detail, matched_target, field, studio_name
+                    )
                 ]
                 if details and not matching_details:
                     candidate_statuses[id(candidate)] = "mismatch"
@@ -1280,23 +1354,29 @@ class MetadataAutomation(PerformerMetadataAutomation):
             for candidate in matching_titles
             if candidate_statuses.get(id(candidate)) == "match"
         ]
+        inbuilt_scraper_matches = [
+            candidate
+            for candidate in matches
+            if "VOD" in (candidate.get("_gae_catalogs") or [])
+        ]
+        preferred_matches = inbuilt_scraper_matches or matches
         unknowns = [
             candidate
             for candidate in matching_titles
             if candidate_statuses.get(id(candidate), "unknown") == "unknown"
         ]
-        if len(matches) == 1:
-            if unknowns:
+        if len(preferred_matches) == 1:
+            if unknowns and not inbuilt_scraper_matches:
                 LOG.info(
                     "Scene id=%s GAE selected unique Studio match despite "
                     "%d unresolved same-title candidate(s)",
                     scene_id,
                     len(unknowns),
                 )
-            return matches[0], "studio_match"
+            return preferred_matches[0], "studio_match"
         if not matches and len(matching_titles) == 1 and unknowns:
             return matching_titles[0], select_title_match(
-                candidates, target, field
+                candidates, matched_target, field
             )[1]
         if not matches and len(matching_titles) == 1:
             return None, "studio_mismatch"
@@ -1324,9 +1404,15 @@ class MetadataAutomation(PerformerMetadataAutomation):
                     if query
                 )
             )
+            title_match_targets = (
+                [f"{match_name} - {subtitle}", match_name]
+                if subtitle
+                else [match_name]
+            )
         else:
             match_name = name
             search_queries = [name]
+            title_match_targets = [name]
 
         for provider_name, source in providers:
             if entity == "performer" and provider_name == "TPDB" and skip_tpdb:
@@ -1391,20 +1477,28 @@ class MetadataAutomation(PerformerMetadataAutomation):
                 selected, status = (
                     self.select_gae_scene_match(
                         candidates,
-                        match_name,
+                        title_match_targets[0],
                         field,
                         studio_name,
                         scene_id,
+                        additional_targets=title_match_targets[1:],
                     )
                     if provider_name == "GayAdultEmpire"
-                    else select_title_match(candidates, match_name, field)
+                    else select_title_match_targets(
+                        candidates,
+                        title_match_targets,
+                        field,
+                    )
                 )
                 title_matched_candidates = [
                     candidate
                     for candidate in candidates
                     if isinstance(candidate, dict)
-                    and gae_candidate_title_matches(
-                        candidate, match_name, field, studio_name
+                    and any(
+                        gae_candidate_title_matches(
+                            candidate, title_target, field, studio_name
+                        )
+                        for title_target in title_match_targets
                     )
                 ]
                 exact_title_candidates = [
@@ -1743,7 +1837,13 @@ class MetadataAutomation(PerformerMetadataAutomation):
         performers: list[dict[str, Any]],
         discover_group_urls: bool = False,
     ) -> tuple[list[str], str | None]:
-        main_title, _subtitle = split_title_components(query_name)
+        main_title, subtitle = split_title_components(query_name)
+        main_title = title_search_query(main_title)
+        title_match_targets = (
+            [f"{main_title} - {subtitle}", main_title]
+            if subtitle
+            else [main_title]
+        )
         missing_title = is_blank(scene.get("title"))
         # Stash exposes screenshots, but not whether a separate cover image is set.
         missing_cover = True
@@ -1866,8 +1966,11 @@ class MetadataAutomation(PerformerMetadataAutomation):
                         error,
                     )
                     continue
-                selected, status = select_scene_title_match(
-                    candidates, main_title, "title", studio_name
+                selected, status = select_scene_title_match_targets(
+                    candidates,
+                    title_match_targets,
+                    "title",
+                    studio_name,
                 )
                 LOG.info(
                     "Scene id=%s provider=GayAdultEmpire URL candidates=%d result=%s",
@@ -2340,17 +2443,13 @@ class MetadataAutomation(PerformerMetadataAutomation):
         else:
             selected_performers = list(performers_by_id.values())
         with PerformerScrapeState(read_only=not self.apply) as scrape_state:
-            if filename:
-                eligible_performers = selected_performers
-                skipped_recent = 0
-            else:
-                eligible_performers = [
-                    performer
-                    for performer in selected_performers
-                    if scrape_state.should_process(performer, force=force_performers)
-                ]
-                eligible_performers.sort(key=scrape_state.last_attempted_at)
-                skipped_recent = len(selected_performers) - len(eligible_performers)
+            eligible_performers = [
+                performer
+                for performer in selected_performers
+                if scrape_state.should_process(performer, force=force_performers)
+            ]
+            eligible_performers.sort(key=scrape_state.last_attempted_at)
+            skipped_recent = len(selected_performers) - len(eligible_performers)
             if limit:
                 eligible_performers = eligible_performers[:limit]
             LOG.info(

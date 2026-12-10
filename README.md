@@ -84,8 +84,12 @@ Title matching also normalizes valid standalone Roman numeral tokens to their
 Arabic numeral equivalents, so `Spokes II` matches `Spokes 2`.
 
 Titles containing a spaced hyphen are searched as a main title and subtitle.
-Both parts are searched, but a candidate must match the main title; a subtitle
-match alone is not enough to select it.
+Both parts are searched. A candidate may match the full title or the main
+title; a full-title match is preferred, and a subtitle-only match is not enough
+to select it. Catalog titles may use `:` where filenames use a spaced hyphen;
+matching compares both components and normalizes leading `The` and numbered
+`Part N` forms. Ampersands and the word `and` are treated as equivalent during
+title matching. Scene URLs use the same full-title-first matching.
 
 For a GayAdultEmpire title match with a known GayAdultEmpire URL, the script
 also uses Stash's `scrapeSceneURL` operation to retrieve the page's full cast,
@@ -281,7 +285,7 @@ Schedule that command with the host's preferred scheduler. `--limit N` limits
 Scenes and, separately, up to N eligible Performers. The Performer limit is
 applied after retry-state filtering and prioritizes never-attempted and
 least-recently-attempted records. Add `--force-performers` to ignore retry dates
-for the full-library Performer phase. A dry run consults existing state without
+for full-library and single-file runs. A dry run consults existing state without
 changing it; it does not create a state database when none exists.
 
 To preview the full-library Performer scheduler without applying updates:
@@ -294,8 +298,8 @@ This dry run processes up to one feature Scene and up to one eligible
 Performer; check `skipped_recent` in the log to confirm recently attempted
 Performers are filtered. Add `--force-performers` to preview bypassing retry
 dates without updating Stash or state. Single-file runs and the standalone
-single-Performer command deliberately bypass cooldown filtering, so use the
-full-library command to test eligibility.
+single-Performer command differ: single-file runs honor cooldown filtering,
+while the standalone command processes its requested Performer directly.
 
 Test a single Performer independently. The default is dry-run; `--apply` is
 required to update Stash. Use a Stash Performer ID to avoid ambiguity, or use

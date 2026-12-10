@@ -644,15 +644,55 @@ class PerformerMetadataAutomation:
         if not self.apply:
             LOG.info("DRY-RUN create and link exact-matched Performer")
             return None
-        result = self.client.graphql(
-            "mutation MetadataAutomationCreatePerformer($input: PerformerCreateInput!) { "
-            "performerCreate(input: $input) { "
-            "id name disambiguation gender birthdate ethnicity country eye_color hair_color "
-            "height_cm measurements fake_tits penis_length circumcised career_start career_end "
-            "tattoos piercings alias_list urls image_path details death_date weight stash_ids { endpoint stash_id } "
-            "} }",
-            {"input": create_input},
-        ).get("performerCreate")
+        try:
+            result = self.client.graphql(
+                "mutation MetadataAutomationCreatePerformer($input: PerformerCreateInput!) { "
+                "performerCreate(input: $input) { "
+                "id name disambiguation gender birthdate ethnicity country eye_color hair_color "
+                "height_cm measurements fake_tits penis_length circumcised career_start career_end "
+                "tattoos piercings alias_list urls image_path details death_date weight stash_ids { endpoint stash_id } "
+                "} }",
+                {"input": create_input},
+            ).get("performerCreate")
+        except AutomationError as error:
+            duplicate = re.search(
+                r"performer with name\s+['\"]([^'\"]+)['\"]\s+already exists",
+                str(error),
+                re.IGNORECASE,
+            )
+            if (
+                not duplicate
+                or normalize_name(duplicate.group(1)) != normalize_name(name)
+            ):
+                raise
+            matches = [
+                performer
+                for performer in self.client.performers(search=name)
+                if normalize_name(performer.get("name")) == normalize_name(name)
+            ]
+            if len(matches) != 1 or not matches[0].get("id"):
+                raise AutomationError(
+                    f"Stash rejected Performer {name!r} as a duplicate, but "
+                    f"lookup found {len(matches)} exact-name matches"
+                ) from error
+            existing = matches[0]
+            existing_id = str(existing["id"])
+            cached = next(
+                (
+                    performer
+                    for performer in performers
+                    if str(performer.get("id") or "") == existing_id
+                ),
+                None,
+            )
+            if cached is None:
+                performers.append(existing)
+                cached = existing
+            LOG.info(
+                "Reusing existing Performer id=%s after duplicate create conflict",
+                existing_id,
+            )
+            return cached
         if not result or not result.get("id"):
             raise AutomationError(f"Stash did not create Performer {name!r}")
         performers.append(result)

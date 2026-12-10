@@ -88,6 +88,7 @@ class MetadataAutomationTests(unittest.TestCase):
 
     def test_matching_normalizes_case_and_punctuation(self):
         self.assertEqual(normalize_name("A.J. Irons"), normalize_name("AJ-Irons"))
+        self.assertEqual(title_match_key("Break Away"), title_match_key("Breakaway"))
 
     def test_group_duration_parser_converts_timestamp_to_seconds(self):
         self.assertEqual(parse_duration_seconds("1:30:45"), 5445)
@@ -171,6 +172,10 @@ class MetadataAutomationTests(unittest.TestCase):
     def test_scene_title_match_normalizes_roman_numerals(self):
         candidate = {"title": "Spokes II"}
 
+        self.assertEqual(
+            title_match_key("Young and Hung 2"),
+            title_match_key("Young & Hung 2"),
+        )
         self.assertEqual(
             title_match_key("Spokes II"),
             title_match_key("Spokes 2"),
@@ -333,6 +338,67 @@ class MetadataAutomationTests(unittest.TestCase):
         self.assertIsNone(selected)
         self.assertEqual(status, "studio_mismatch")
 
+    def test_gae_matches_composite_title_with_article_and_number_variants(self):
+        candidate = {
+            "title": "Deliverance: Code of Conduct Part 2",
+            "url": (
+                "https://www.gaydvdempire.com/2580232/"
+                "deliverance-code-of-conduct-part-2-porn-videos.html"
+            ),
+        }
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.scrape_scene_url_candidates = lambda _url: [
+            {
+                "title": "Deliverance: Code of Conduct Part 2",
+                "studio": {"name": "Falcon Studios"},
+            }
+        ]
+
+        selected, status = automation.select_gae_scene_match(
+            [candidate],
+            "Deliverance - The Code of Conduct 2",
+            "title",
+            "Falcon Studios",
+            "scene-1",
+        )
+
+        self.assertIs(selected, candidate)
+        self.assertEqual(status, "studio_match")
+        self.assertEqual(
+            select_scene_title_match(
+                [{"title": "Deliverance: Code of Conduct Part 2"}],
+                "Deliverance - The Code of Conduct 2",
+                "title",
+                "Falcon Studios",
+            ),
+            (
+                {"title": "Deliverance: Code of Conduct Part 2"},
+                "normalized_title",
+            ),
+        )
+
+    def test_gae_composite_title_requires_matching_main_title(self):
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.scrape_scene_url_candidates = lambda _url: self.fail(
+            "A different main title must not be URL-scraped as a match"
+        )
+
+        selected, status = automation.select_gae_scene_match(
+            [
+                {
+                    "title": "Different Movie: Code of Conduct Part 2",
+                    "url": "https://www.gaydvdempire.com/2580232/example.html",
+                }
+            ],
+            "Deliverance - The Code of Conduct 2",
+            "title",
+            "Falcon Studios",
+            "scene-1",
+        )
+
+        self.assertIsNone(selected)
+        self.assertEqual(status, "no_exact_match")
+
     def test_gae_search_combines_vod_and_dvd_results_and_matches_studio_suffix(self):
         dvd_url = (
             "https://www.gaydvdempire.com/29442/"
@@ -422,6 +488,66 @@ class MetadataAutomationTests(unittest.TestCase):
                 "swim-meat-1-high-octane-gay-porn-movies.html"
             ],
         )
+
+    def test_gae_search_keeps_distinct_products_with_the_same_title_slug(self):
+        first_url = (
+            "https://www.gaydvdempire.com/1762717/"
+            "open-house-gay-porn-movies.html"
+        )
+        matching_url = (
+            "https://www.gaydvdempire.com/2526880/"
+            "open-house-porn-videos.html"
+        )
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.scrape_candidates = lambda *_args, **_kwargs: [
+            {"title": "Open House", "url": matching_url}
+        ]
+        automation.gayadultempire_dvd_scene_candidates = lambda _query: [
+            {"title": "Open House", "url": first_url},
+            {
+                "title": "Open House",
+                "url": (
+                    "https://www.gaydvdempire.com/1413439/"
+                    "open-house-gay-porn-movies.html"
+                ),
+            },
+        ]
+
+        candidates = automation.gayadultempire_scene_candidates(
+            "Open House",
+            {"scraper_id": "gae-scene"},
+            "scene-1",
+            "Jocks Video",
+            "Open House",
+        )
+        scraped_urls = []
+
+        def scrape_url(url):
+            scraped_urls.append(url)
+            studio = "Colt Studio" if url == first_url else "Jocks Studios"
+            return [{"title": "Open House", "studio": {"name": studio}}]
+
+        automation.scrape_scene_url_candidates = scrape_url
+        selected, status = automation.select_gae_scene_match(
+            candidates,
+            "Open House",
+            "title",
+            "Jocks Video",
+            "scene-1",
+        )
+
+        self.assertEqual(len(candidates), 3)
+        self.assertEqual(
+            set(scraped_urls),
+            {
+                first_url,
+                "https://www.gaydvdempire.com/1413439/"
+                "open-house-gay-porn-movies.html",
+                matching_url,
+            },
+        )
+        self.assertEqual(selected["url"], matching_url)
+        self.assertEqual(status, "studio_match")
 
     def test_gae_unique_studio_match_wins_over_unknown_same_title_candidate(self):
         automation = MetadataAutomation.__new__(MetadataAutomation)
@@ -771,11 +897,15 @@ class MetadataAutomationTests(unittest.TestCase):
             ],
         )
 
-    def test_scene_search_uses_main_title_and_subtitle_but_matches_main_only(self):
+    def test_scene_search_matches_full_title_or_main_title_but_not_subtitle(self):
         automation = MetadataAutomation.__new__(MetadataAutomation)
         main_candidate = {
             "title": "Splash Shots",
             "url": "https://gae.test/splash-shots",
+        }
+        full_title_candidate = {
+            "title": "Splash Shots: Memories of Summer",
+            "url": "https://gae.test/splash-shots-memories",
         }
         subtitle_candidate = {
             "title": "Memories of Summer",
@@ -783,8 +913,8 @@ class MetadataAutomationTests(unittest.TestCase):
         }
         searches = []
         query_results = {
-            "Splash Shots": [main_candidate],
-            "Memories of Summer": [subtitle_candidate, main_candidate],
+            "Splash Shots": [full_title_candidate],
+            "Memories of Summer": [subtitle_candidate, full_title_candidate],
         }
         automation.scrape_candidates = lambda query, *_args, **_kwargs: (
             searches.append(query) or query_results[query]
@@ -805,12 +935,26 @@ class MetadataAutomationTests(unittest.TestCase):
             matches,
             [
                 (
-                    main_candidate,
+                    full_title_candidate,
                     "GayAdultEmpire",
                     {"scraper_id": "gae-scene"},
                 )
             ],
         )
+
+        searches.clear()
+        query_results["Splash Shots"] = [main_candidate]
+        query_results["Memories of Summer"] = [subtitle_candidate]
+        matches = list(
+            automation.matching_results(
+                "scene",
+                "Splash Shots 1 - Memories of Summer",
+                [("GayAdultEmpire", {"scraper_id": "gae-scene"})],
+                "title",
+            )
+        )
+        self.assertEqual(searches, ["Splash Shots", "Memories of Summer"])
+        self.assertEqual(matches[0][0], main_candidate)
 
         searches.clear()
         query_results["Splash Shots"] = []
@@ -825,6 +969,45 @@ class MetadataAutomationTests(unittest.TestCase):
         )
         self.assertEqual(searches, ["Splash Shots", "Memories of Summer"])
         self.assertEqual(matches, [])
+
+        searches.clear()
+        query_results["Splash Shots"] = [full_title_candidate]
+        query_results["Memories of Summer"] = [full_title_candidate]
+        matches = list(
+            automation.matching_results(
+                "scene",
+                "Splash Shots 1 - Memories of Summer",
+                [("TMDB", {"tmdb_api": True})],
+                "title",
+            )
+        )
+        self.assertEqual(searches, ["Splash Shots", "Memories of Summer"])
+        self.assertEqual(matches[0][0], full_title_candidate)
+
+    def test_gae_verifies_studio_for_full_split_title_match(self):
+        candidate = {
+            "title": "Splash Shots: Memories of Summer",
+            "urls": ["https://www.gayadultempire.com/feature/123"],
+        }
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.scrape_scene_url_candidates = lambda _url: [
+            {
+                "title": "Splash Shots: Memories of Summer",
+                "studio": {"name": "Falcon"},
+            }
+        ]
+
+        selected, status = automation.select_gae_scene_match(
+            [candidate],
+            "Splash Shots - Memories of Summer",
+            "title",
+            "Falcon Studios",
+            "scene-1",
+            additional_targets=["Splash Shots"],
+        )
+
+        self.assertIs(selected, candidate)
+        self.assertEqual(status, "studio_match")
 
     def test_gae_logs_candidate_titles_when_no_exact_title_match_exists(self):
         automation = MetadataAutomation.__new__(MetadataAutomation)
@@ -1812,7 +1995,7 @@ class MetadataAutomationTests(unittest.TestCase):
             "performers": [],
         }
         scene_detail = {
-            "title": "Splash Shots",
+            "title": "Splash Shots: Memories of Summer",
             "studio": {"name": "Falcon Studios"},
             "director": "A Director",
             "date": "1988-01-01",
@@ -2510,7 +2693,78 @@ class MetadataAutomationTests(unittest.TestCase):
         processed = []
         automation.process_performer = lambda item: processed.append(item)
 
-        automation.run(filename="Feature Name")
+        class FakeState:
+            def __init__(self, *, read_only=False):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def should_process(self, _performer, *, force=False):
+                return True
+
+            def last_attempted_at(self, _performer):
+                return 0
+
+        with patch("scrape_feature_metadata.PerformerScrapeState", FakeState):
+            automation.run(filename="Feature Name")
+
+        self.assertEqual(processed, [performer])
+
+    def test_single_file_run_respects_performer_retry_state_and_force(self):
+        performer = {"id": "performer-1", "name": "Performer"}
+        scene = {
+            "id": "scene-1",
+            "title": "",
+            "files": [{"path": "/data/features/Feature Name.mkv"}],
+            "performers": [performer],
+        }
+
+        class FakeClient:
+            def scenes(self):
+                return [scene]
+
+            def groups(self):
+                return []
+
+            def studios(self):
+                return []
+
+            def performers(self):
+                return [performer]
+
+        class FakeState:
+            def __init__(self, *, read_only=False):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def should_process(self, _performer, *, force=False):
+                return force
+
+            def last_attempted_at(self, _performer):
+                return 0
+
+        automation = MetadataAutomation.__new__(MetadataAutomation)
+        automation.client = FakeClient()
+        automation.apply = False
+        automation.load_tags = lambda: None
+        automation.process_scene = lambda *_args, **_kwargs: None
+        processed = []
+        automation.process_performer = lambda item: processed.append(item)
+
+        with patch("scrape_feature_metadata.PerformerScrapeState", FakeState):
+            automation.run(filename="Feature Name")
+            self.assertEqual(processed, [])
+
+            automation.run(filename="Feature Name", force_performers=True)
 
         self.assertEqual(processed, [performer])
 

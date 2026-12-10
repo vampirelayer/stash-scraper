@@ -32,6 +32,53 @@ class PerformerMetadataCliTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             parse_args([])
 
+    def test_create_performer_reuses_existing_record_after_duplicate_error(self):
+        existing = {"id": "performer-1", "name": "Brad Benton"}
+
+        class FakeClient:
+            search = None
+
+            def graphql(self, _query, _variables):
+                raise AutomationError(
+                    "Stash GraphQL error: performer with name "
+                    "'Brad Benton' already exists"
+                )
+
+            def performers(self, search=None):
+                self.search = search
+                return [existing]
+
+        automation = PerformerMetadataAutomation.__new__(
+            PerformerMetadataAutomation
+        )
+        automation.client = FakeClient()
+        automation.apply = True
+        performers = []
+
+        result = automation.create_performer_from_scrape(
+            {"name": "Brad Benton"}, None, performers
+        )
+
+        self.assertIs(result, existing)
+        self.assertEqual(automation.client.search, "Brad Benton")
+        self.assertEqual(performers, [existing])
+
+    def test_create_performer_does_not_hide_other_graphql_errors(self):
+        class FakeClient:
+            def graphql(self, _query, _variables):
+                raise AutomationError("Stash GraphQL error: database unavailable")
+
+        automation = PerformerMetadataAutomation.__new__(
+            PerformerMetadataAutomation
+        )
+        automation.client = FakeClient()
+        automation.apply = True
+
+        with self.assertRaisesRegex(AutomationError, "database unavailable"):
+            automation.create_performer_from_scrape(
+                {"name": "Brad Benton"}, None, []
+            )
+
     def test_stashdb_id_selects_exact_candidate_without_weakening_name_check(self):
         desired = {
             "name": "Anthony Cox",
